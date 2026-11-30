@@ -55,6 +55,8 @@ from real_world_rail_weather import (
 )
 from bilbao_cbtc_ato import BilbaoCBTCATOController
 from eco_governor import EcoConfig, EcoGovernor, default_eco_config, physical_eco_config
+import wheel_rail_grip as _GRIP
+import zone_mix as _ZMIX
 import eval_counter as _EC
 from goodall_trajectory_shield import (
     TrajectoryShieldConfig,
@@ -118,6 +120,15 @@ WX_LATENCY_S = (0.3, 3.0)
 WX_API_SLOT_S = 900.0
 WX_API_BIAS = (1.5, 0.04)       # per-leg representativeness bias, std (degC, mu)
 WX_API_NOISE = (0.3, 0.01)      # per-request noise, std (degC, mu)
+# Rail grip (wheel_rail_grip.py):
+#   "slip":    no grip sensor on the track. The commanded effort is a share of the grip the controller believes in;
+#              the wheel-rail contact carries it through a creep-force curve, and wheel-slide protection holds it at
+#              the adhesion limit when the demand is too high. The grip is estimated on board from the creep (axle
+#              encoder vs ground-speed radar) and the delivered force, starting from the weather service at
+#              departure and following its changes along the route.
+#   "station": rail-grip sensor at each station (exact there), then the weather-service changes; the delivered force
+#              always scales with the true grip (earlier model).
+GRIP_MODE = "slip"
 
 class MPCTransitionRailroadEnv:
     def __init__(
@@ -275,7 +286,8 @@ class MPCTransitionRailroadEnv:
         else:
             self._wx_true_T = None
             self._wx_true_mu = None
-        self._wx_mu_leg = self.station_mu
+        self._wx_mu_leg = self.station_mu    # true grip of the leg's corridor (plant reference)
+        self._grip_patches = list(getattr(self.corridor, "grip_patches", None) or [])
         self._wx_station = (self.station_temp_c, self.station_mu)
         self._wx_anchor = None
         self._wx_pending = False
@@ -284,6 +296,7 @@ class MPCTransitionRailroadEnv:
         self.wx_requests = 0
         self.wx_failures = 0
         self.wx_updates = 0
+        self._grip_init()
         self.speed_sensor_noise_mps = float(getattr(self.corridor, "speed_sensor_noise_mps", 0.0))
         self.unmodeled_drag_factor = float(getattr(self.corridor, "unmodeled_drag_factor", 1.0))
         self.sensor_rng = np.random.default_rng(int(getattr(self.corridor, "sensor_noise_seed", 0)))
@@ -368,11 +381,18 @@ class MPCTransitionRailroadEnv:
             self._wx_pending = False
             if not self._wx_fail:
                 T_api, mu_api = self._wx_api_value(self._wx_req_k)
+                if self.grip_est is not None:
+                    # No grip sensor: the reported grip change moves the onboard belief (the bias cancels).
+                    if self._wx_mu_api_last is not None:
+                        self.grip_est.shift(mu_api - self._wx_mu_api_last)
+                    self._wx_mu_api_last = mu_api
                 if self._wx_anchor is None:
                     self._wx_anchor = (T_api, mu_api)
                 else:
                     T_st, mu_st = self._wx_station
-                    self._apply_known_weather(T_st + T_api - self._wx_anchor[0], mu_st + mu_api - self._wx_anchor[1])
+                    mu_new = (self.grip_est.mean() if self.grip_est is not None
+                              else mu_st + mu_api - self._wx_anchor[1])
+                    self._apply_known_weather(T_st + T_api - self._wx_anchor[0], mu_new)
         if not self._wx_pending and (k - self._wx_last_req_k) * dt >= WX_FETCH_PERIOD_S - 1e-9:
             r = np.random.default_rng((int(getattr(self.corridor, "sensor_noise_seed", 0)), 78, self._wx_req_idx))
             self._wx_req_idx += 1
@@ -386,15 +406,104 @@ class MPCTransitionRailroadEnv:
 
     def _true_weather_factors(self, rho_known: float, cwr_known: float) -> tuple[float, float, float]:
         """Plant-side (true) air density, CWR curve factor and copper-loss factor at the current step."""
+        patch = self._grip_patch_factor()
         if self._wx_true_T is None:
+            if self._grip_patches:
+                self.true_physics.max_traction_accel = self.corridor.max_traction_accel * patch
+                self.true_physics.max_braking_decel = self.corridor.max_service_braking * patch
             return rho_known, cwr_known, 1.0 + 0.00393 * max(0.0, self.station_temp_c - 20.0)
         kk = min(self.k_elapsed, len(self._wx_true_T) - 1)
         T = float(self._wx_true_T[kk])
-        mu_scale = float(self._wx_true_mu[kk]) / self._wx_mu_leg
+        mu_scale = float(self._wx_true_mu[kk]) / self._wx_mu_leg * patch
         self.true_physics.max_traction_accel = self.corridor.max_traction_accel * mu_scale
         self.true_physics.max_braking_decel = self.corridor.max_service_braking * mu_scale
         return (293.15 / max(250.0, 273.15 + T), 1.0 + 0.0045 * max(0.0, T - 25.0),
                 1.0 + 0.00393 * max(0.0, T - 20.0))
+
+    # ---- Rail grip (GRIP_MODE "slip", wheel_rail_grip.py) ----
+    def _grip_init(self) -> None:
+        """Departure: grip belief from the weather service (no track sensor); plant-side creep scale of the leg."""
+        self.wsp_steps = 0
+        self.grip_abs_err_sum = 0.0
+        self.grip_err_n = 0
+        self.creep_last = 0.0
+        self.wsp_last = False
+        self._grip_f_del = 0.0
+        self._grip_us = 0.0
+        self._wx_mu_api_last = None
+        self.grip_est = None
+        if GRIP_MODE != "slip":
+            return
+        seed = int(getattr(self.corridor, "sensor_noise_seed", 0))
+        self._grip_rng = np.random.default_rng((seed, 81))
+        z = float(np.random.default_rng((seed, 82)).normal())
+        self._grip_s0_leg = _GRIP.CREEP_S0 * math.exp(_GRIP.CREEP_S0_LEG_SPREAD * z)
+        if self._wx_true_T is not None:
+            _, mu0 = self._wx_api_value(0)
+        else:
+            b = np.random.default_rng((seed, 77, 0)).normal(0.0, 1.0, 2)
+            mu0 = self._wx_mu_leg + WX_API_BIAS[1] * b[1]
+        sig0 = math.hypot(WX_API_BIAS[1], WX_API_NOISE[1])
+        self.grip_est = _GRIP.GripEstimator(float(np.clip(mu0, 0.55, 1.0)), sig0)
+        self.station_mu = float(np.clip(self.grip_est.mean(), 0.55, 1.0))
+
+    def _grip_patch_factor(self) -> float:
+        """Local grip loss the weather service cannot see (leaves, oil, frost patch): corridor.grip_patches =
+        [(x_from_m, x_to_m, factor), ...] along the leg; plant only (stress test, none in the benchmark suites)."""
+        for x0, x1, f in self._grip_patches:
+            if x0 <= self.x_curr < x1:
+                return float(f)
+        return 1.0
+
+    def _grip_mu_true(self) -> float:
+        base = self._wx_mu_leg if self._wx_true_mu is None else \
+            float(self._wx_true_mu[min(self.k_elapsed, len(self._wx_true_mu) - 1)])
+        return base * self._grip_patch_factor()
+
+    def _plant_propulsion(self) -> float:
+        """True propulsion/brake force delivered to the train at this step (after _true_weather_factors)."""
+        tp = self.true_physics
+        if GRIP_MODE != "slip":
+            return self.u_act * tp.max_propulsion_force(self.v_curr, self.u_act)
+        # The drivetrain delivers the effort as a share of the capacity the controller believes in (its grip).
+        f_dem = self.u_act * self.physics.max_propulsion_force(self.v_curr, self.u_act)
+        cap_true = tp.M_eff * (tp.max_traction_accel if self.u_act >= 0.0 else tp.max_braking_decel)
+        ripple = float(self._grip_rng.normal())
+        f, s, wsp = _GRIP.contact(f_dem, cap_true / _GRIP.ETA_WSP, self._grip_mu_true(), self._grip_s0_leg, ripple)
+        self._grip_f_del = f
+        self.creep_last = s
+        self.wsp_last = wsp
+        self.wsp_steps += int(wsp)
+        return f
+
+    def _grip_observe(self) -> None:
+        """Onboard grip estimate from creep (axle encoder vs ground radar) and delivered force; syncs the controller."""
+        est = self.grip_est
+        self._grip_us = 0.0
+        if est is None:
+            return
+        v = self.v_curr
+        n_r = float(self._grip_rng.normal())
+        t_g0 = time.thread_time()
+        est.predict()
+        if v > 1e-3:
+            sig_r = max(_GRIP.RADAR_ACC_ABS_MPS, _GRIP.RADAR_ACC_REL * v)
+            v_radar = max(1e-3, v + sig_r * n_r)
+            creep_meas = v * (1.0 + self.creep_last) / v_radar - 1.0
+            ph = self.physics
+            if self.u_act >= 0.0:
+                cap_dry = ph.M_eff * ph.max_traction_accel / max(1e-6, self.station_mu)
+            else:
+                cap_dry = ph.M_eff * ph.max_braking_decel / max(1e-6, self.station_mu)
+            est.update(self._grip_f_del, cap_dry, creep_meas, self.wsp_last, v_radar)
+        if WX_POLICY != "oracle":
+            mu_new = float(np.clip(est.mean(), 0.55, 1.0))
+            if abs(mu_new - self.station_mu) > 0.005:
+                self._apply_known_weather(self.station_temp_c, mu_new)
+        self._grip_us = (time.thread_time() - t_g0) * 1e6
+        if v > _GRIP.GRIP_MIN_SPEED_MPS:
+            self.grip_abs_err_sum += abs(self.station_mu - self._grip_mu_true())
+            self.grip_err_n += 1
 
     def _mkf_init(self) -> None:
         """Departure mass-ID Kalman filter state: x = (theta = 1000 / M_eff, wind d), ticket and anemometer priors."""
@@ -1014,7 +1123,7 @@ class MPCTransitionRailroadEnv:
 
             u_clamped = -1.0 if u_cmd < -1.0 else (1.0 if u_cmd > 1.0 else float(u_cmd))
             self.u_act = 0.72 * u_clamped + 0.28 * self.u_act
-            f_prop_true = self.u_act * self.true_physics.max_propulsion_force(self.v_curr, self.u_act)
+            f_prop_true = self._plant_propulsion()
             f_drag_true = self.true_physics.basic_resistance(self.v_curr) * rho_true * self.unmodeled_drag_factor
             f_grade_true = self.true_physics.grade_resistance(self.x_curr)
             f_curve_true = self.true_physics.curve_resistance(self.x_curr) * cwr_true
@@ -1045,7 +1154,10 @@ class MPCTransitionRailroadEnv:
             a_meas_no_mom = ((v_next_meas - self.v_meas) - inertia_mom_meas) / self.corridor.dt
             a_meas_obs = (v_next_meas - self.v_meas) / self.corridor.dt
 
-            f_prop_est = self.u_act * self.physics.max_propulsion_force(self.v_meas, self.u_act)
+            if GRIP_MODE == "slip":   # the drivetrain knows the force it delivered (also while WSP regulates)
+                f_prop_est = self._grip_f_del
+            else:
+                f_prop_est = self.u_act * self.physics.max_propulsion_force(self.v_meas, self.u_act)
             f_drag_est = self.physics.basic_resistance(self.v_meas) * rho_air_station
             f_grade_est = self.physics.grade_resistance(self.x_curr)
             f_curve_est = self.physics.curve_resistance(self.x_curr) * cwr_thermal_factor
@@ -1089,6 +1201,9 @@ class MPCTransitionRailroadEnv:
                     alpha_lyap = al_lo if al_raw < al_lo else (0.82 if al_raw > 0.82 else al_raw)
                     self.d_hat = float((1.0 - alpha_lyap) * self.d_hat + alpha_lyap * d_step)
 
+            # Onboard grip estimate (creep + delivered force); updates the controller's grip for the next step.
+            self._grip_observe()
+
             # 3. Fair Traction Energy Measurement (Inverter/Motor Copper & Transient Losses + Electrodynamic Regen Blending)
             avg_v = 0.5 * (self.v_curr + v_next)
             if f_prop_true >= 0.0:
@@ -1098,7 +1213,8 @@ class MPCTransitionRailroadEnv:
                 slew_loss = 0.24 * (max(0.0, a_real - 0.52) ** 2) + 0.20 * (min(1.5, jerk) ** 2) + ramp_slew
                 eta_raw = 0.92 - 0.16 * cu_temp_factor * (self.u_act ** 2) - slew_loss - 0.010 * (max(0.0, avg_v - 13.4) ** 2)
                 eta_trac = 0.58 if eta_raw < 0.58 else (0.92 if eta_raw > 0.92 else eta_raw)
-                step_kwh = ((f_prop_true / eta_trac) * avg_v * self.corridor.dt) / 3.6e6
+                # the wheels turn faster than the train by the creep: that slip power is also drawn
+                step_kwh = ((f_prop_true / eta_trac) * avg_v * (1.0 + abs(self.creep_last)) * self.corridor.dt) / 3.6e6
                 self.energy_kwh += step_kwh
                 self._e_diag = (1, f_prop_true * avg_v * self.corridor.dt / 3.6e6, eta_trac,
                                 0.16 * cu_temp_factor * (self.u_act ** 2), slew_loss - ramp_slew, ramp_slew,
@@ -1184,12 +1300,12 @@ class MPCTransitionRailroadEnv:
                     "rho_1": rho_1_vel,
                     "rho_2": rho_2_acc,
                     "rho_3": rho_3_jerk,
-                    "step_us": mpc_only_us,
+                    "step_us": mpc_only_us + self._grip_us,   # MPC + onboard grip filter
                     "emu_us": emu_step_us,
                     "pol_us": policy_infer_us if (sub_idx == 0) else 0.0,
                     "sh_us": macro_shield_us if (sub_idx == 0) else 0.0,
                     "is_macro_entry": bool(sub_idx == 0),
-                    "total_step_us": total_step_us,
+                    "total_step_us": total_step_us + self._grip_us,
                     "is_dwell": False,
                     "e_diag": getattr(self, "_e_diag", None),
                 })
@@ -1331,6 +1447,8 @@ class MPCTransitionRailroadEnv:
         done = False
 
         for sub_idx in range(n_substeps):
+            if GRIP_MODE == "slip":   # no track grip sensor: Bilbao plans with the onboard grip estimate
+                bilbao_ctrl.adh_mu_known = self.station_mu
             t0 = time.thread_time()
             _EC.N[0] += 1
             u_cmd, v_ff, v_cmd_pi, replanned = bilbao_ctrl.select_microscopic_action(
@@ -1350,7 +1468,7 @@ class MPCTransitionRailroadEnv:
             rho_true, cwr_true, cu_temp_factor = self._true_weather_factors(rho_air_station, cwr_thermal_factor)
             u_clamped = -1.0 if u_cmd < -1.0 else (1.0 if u_cmd > 1.0 else float(u_cmd))
             self.u_act = 0.72 * u_clamped + 0.28 * self.u_act
-            f_prop_true = self.u_act * self.true_physics.max_propulsion_force(self.v_curr, self.u_act)
+            f_prop_true = self._plant_propulsion()
             f_drag_true = self.true_physics.basic_resistance(self.v_curr) * rho_true * self.unmodeled_drag_factor
             f_grade_true = self.true_physics.grade_resistance(self.x_curr)
             f_curve_true = self.true_physics.curve_resistance(self.x_curr) * cwr_true
@@ -1379,7 +1497,10 @@ class MPCTransitionRailroadEnv:
             # once moving, it relies on its open-line disturbance observer without 8-step anemometer reads:
             self.d_hat_prev = self.d_hat
             a_meas_no_mom = ((v_next_meas - self.v_meas) - inertia_mom_meas) / self.corridor.dt
-            f_prop_est = self.u_act * self.physics.max_propulsion_force(self.v_meas, self.u_act)
+            if GRIP_MODE == "slip":
+                f_prop_est = self._grip_f_del
+            else:
+                f_prop_est = self.u_act * self.physics.max_propulsion_force(self.v_meas, self.u_act)
             f_drag_est = self.physics.basic_resistance(self.v_meas) * rho_air_station
             f_grade_est = self.physics.grade_resistance(self.x_curr)
             f_curve_est = self.physics.curve_resistance(self.x_curr) * cwr_thermal_factor
@@ -1389,6 +1510,7 @@ class MPCTransitionRailroadEnv:
                 self.d_hat *= 0.25
             else:
                 self.d_hat = float(0.55 * self.d_hat + 0.45 * d_step)
+            self._grip_observe()
 
             # Fair Traction Energy Measurement (identical physical formula to step()):
             # Bilbao RMBTP plans at 90% max acceleration (a_plan_cap = 1.02 m/s^2) and 90% braking (b_plan_cap = 0.686 m/s^2)
@@ -1400,7 +1522,7 @@ class MPCTransitionRailroadEnv:
                 slew_loss = 0.24 * (max(0.0, a_real - 0.52) ** 2) + 0.20 * (min(1.5, jerk) ** 2) + ramp_slew
                 eta_raw = 0.92 - 0.16 * cu_temp_factor * (self.u_act ** 2) - slew_loss - 0.010 * (max(0.0, avg_v - 13.4) ** 2)
                 eta_trac = 0.58 if eta_raw < 0.58 else (0.92 if eta_raw > 0.92 else eta_raw)
-                step_kwh = ((f_prop_true / eta_trac) * avg_v * self.corridor.dt) / 3.6e6
+                step_kwh = ((f_prop_true / eta_trac) * avg_v * (1.0 + abs(self.creep_last)) * self.corridor.dt) / 3.6e6
                 self.energy_kwh += step_kwh
             else:
                 rb_raw = 1.0 - 1.6 * max(0.0, b_eff_plan - 0.70) - 0.8 * max(0.0, abs(a_real) - 0.68)
@@ -1448,12 +1570,12 @@ class MPCTransitionRailroadEnv:
                     "rho_1": rho_1_vel,
                     "rho_2": rho_2_acc,
                     "rho_3": rho_3_jerk,
-                    "step_us": ctrl_step_us,
+                    "step_us": ctrl_step_us + self._grip_us,
                     "emu_us": 0.0,
                     "pol_us": 0.0,
                     "sh_us": 0.0,
                     "is_macro_entry": bool(sub_idx == 0),
-                    "total_step_us": ctrl_step_us,
+                    "total_step_us": ctrl_step_us + self._grip_us,
                     "is_dwell": False,
                 })
 
@@ -1637,7 +1759,7 @@ def train_pure_ppo_cosine_pilot(
     # Validation set for checkpoint selection: 6 journeys (1..5 stations), half with extreme weather.
     # Seeds 70000+ are disjoint from tuning (5000+29k) and evaluation (9000+29k) seeds.
     val_scens = [
-        generate_multi_station_scenario(
+        _ZMIX.training_journey(
             seed=70000 + seed * 13 + v_i * 31, n_legs=0, wind_mode=wind_mode,
             allow_infeasible_breaks=False, extreme_noise=(v_i % 2 == 1),
         )
@@ -1664,7 +1786,7 @@ def train_pure_ppo_cosine_pilot(
         env.train_progress = float(epoch - 1) / float(max(1, epochs))
         for batch_sc in range(3):
             # One of the three training journeys per epoch uses extreme weather (Table tab:extreme):
-            scen = generate_multi_station_scenario(
+            scen = _ZMIX.training_journey(
                 seed=seed * 1000 + epoch * 53 + batch_sc * 17, n_legs=0, wind_mode=wind_mode,
                 allow_infeasible_breaks=False, extreme_noise=(batch_sc == 2),
             )
@@ -1841,6 +1963,7 @@ def evaluate_multi_station_journey(
     actual_clock_t = float(scenario["legs"][0]["t_start"])
     _EC.N[0] = 0                     # model evaluations of this journey (machine-independent compute)
     n_unsafe_tot, n_monitored_tot, n_unsafe_prop_tot = 0, 0, 0
+    n_wsp_tot, grip_err_sum, grip_err_n = 0, 0.0, 0
 
     eco_journey = None   # adaptive eco governor: one object per journey (learns across its legs)
     for leg in scenario["legs"]:
@@ -1874,8 +1997,8 @@ def evaluate_multi_station_journey(
                     env.eco = eco_journey
                 else:
                     env.eco = EcoGovernor(ECO_CONFIG) if ECO_CONFIG is not False else None
-            elif ECO_MODE == "physical":    # default: physics-based governor, same for both pilots
-                env.eco = EcoGovernor(physical_eco_config(schedule_bound=env.eco is not None))
+            elif ECO_MODE == "physical":    # default: physics-based governor, identical for methods 2-7
+                env.eco = EcoGovernor(physical_eco_config(schedule_bound=False))
             elif mode == "RL_LEARNED" and OUR_ECO_ENERGY_LIMITS:   # --eco-mode rules: tuned fixed rules
                 env.eco = EcoGovernor(default_eco_config(True, schedule_bound=env.eco is not None, energy_limits=True))
         obs = env.reset(corridor_override=cor_leg, wind_profile=wind_prof)
@@ -1996,6 +2119,9 @@ def evaluate_multi_station_journey(
         tot_coast += env.coast_macro_steps
         tot_coast_aborts += env.coast_aborts
         n_unsafe_tot += env.unsafe_steps
+        n_wsp_tot += env.wsp_steps
+        grip_err_sum += env.grip_abs_err_sum
+        grip_err_n += env.grip_err_n
         n_unsafe_prop_tot += env.unsafe_proposed_steps
         n_monitored_tot += env.monitored_steps
         if sh_obj is not None:
@@ -2095,6 +2221,9 @@ def evaluate_multi_station_journey(
         "monitored_steps": int(n_monitored_tot),
         "unsafe_proposed_steps": int(n_unsafe_prop_tot) if mode != "BILBAO_CBTC_ATO" else -1,
         "model_evals": int(_EC.N[0]),
+        "wsp_steps": int(n_wsp_tot),
+        "grip_mae": float(grip_err_sum / max(1, grip_err_n)),
+        "grip_mode": GRIP_MODE,
         "state_unsafe_steps": int(n_state_unsafe),
         "state_unsafe_phys_steps": int(n_state_unsafe_phys),
         "state_unsafe_speed": int(state_by_prop["speed"]),
@@ -2359,6 +2488,8 @@ def _serialize_scenarios_subset(
                 "state_unsafe_jerk": int(r.get("state_unsafe_jerk", 0)),
                 "state_unsafe_deadline": int(r.get("state_unsafe_deadline", 0)),
                 "state_overspeed_max_mps": round(float(r.get("state_overspeed_max_mps", 0.0)), 4),
+                "wsp_steps": int(r.get("wsp_steps", 0)),
+                "grip_mae": round(float(r.get("grip_mae", 0.0)), 4),
                 "property_counts": dict(r.get("property_counts", {})),
                 "peak_pressures": dict(r.get("peak_pressures", {})),
             }
@@ -2400,6 +2531,8 @@ def _serialize_scenarios_subset(
                 "state_unsafe_jerk": int(m_entry.get("state_unsafe_jerk", 0)),
                 "state_unsafe_deadline": int(m_entry.get("state_unsafe_deadline", 0)),
                 "state_overspeed_max_mps": round(float(m_entry.get("state_overspeed_max_mps", 0.0)), 4),
+                "wsp_steps": int(m_entry.get("wsp_steps", 0)),
+                "grip_mae": round(float(m_entry.get("grip_mae", 0.0)), 4),
             })
 
         json_records.append({
@@ -2478,7 +2611,8 @@ def _print_spike_profiler(dmps_runs: list[dict], subset_label: str) -> None:
 
 
 def main():
-    global STATION_ANEMOMETER2_X_M, PILOT_COASTING, OUR_A_START_CENTER, WX_POLICY
+    global STATION_ANEMOMETER2_X_M, PILOT_COASTING, OUR_A_START_CENTER, WX_POLICY, GRIP_MODE
+    global ECO_CONFIG, ECO_MODE, OUR_ECO_ENERGY_LIMITS
     ap = argparse.ArgumentParser(description="Multi-Property PPO + Hierarchical Contract Shielding (3-Station ~16.5 km)")
     ap.add_argument("--epochs", type=int, default=220, help="PPO training epochs (logarithmic convergence around ~180-220)")
     ap.add_argument("--eval-runs", type=int, default=30, help="Number of 3-station multi-km test scenarios")
@@ -2527,6 +2661,8 @@ def main():
         help="Departure mass-ID approach: position (m) of the 2nd platform-end anemometer; the window runs until "
         "the train passes it. 0 = station-only approach (station anemometer, fixed 8-step window).",
     )
+    ap.add_argument("--grip-mode", type=str, default=GRIP_MODE, choices=["slip", "station"],
+                    help="Rail grip: onboard wheel-slip estimate (no track sensor) or station grip sensor (earlier model)")
     ap.add_argument("--weather-update", type=str, default=WX_POLICY, choices=["station", "online", "oracle"],
                     help="Slow-weather knowledge: station only, station + weather service along the route, or oracle "
                          "(only matters when the plant weather varies along the leg)")
@@ -2558,6 +2694,7 @@ def main():
     if args.eco_config:
         ECO_CONFIG = False if args.eco_config == "off" else EcoConfig.from_json(args.eco_config)
     WX_POLICY = str(args.weather_update)
+    GRIP_MODE = str(args.grip_mode)
     PILOT_COASTING = bool(args.coast)
 
     if args.harsh_weather is not None:

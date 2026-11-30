@@ -8,6 +8,15 @@ import math
 import numpy as np
 from railroad_corridor import RailroadCorridor
 
+# Clock feedback inside the landing: at every step (until 85% of the landing phase), the landing curve moves a share
+# LANDING_FB_GAIN towards the entry speed whose half-cosine landing ends at deadline - LANDING_FB_LEAD_S, within the
+# comfort braking limits. LANDING_FB_LEAD_S is the measured arrival time minus the end time of the landing curve:
+# negative, the train stops on average 0.47 s before its curve ends, so the curve is aimed
+# 0.47 s past the deadline. Calibrated on the tuning journeys (seeds 5000+29k, feedback off, 3 seeds x SRL-IETTO and
+# our pilots m2/m4/m5, 1212 legs: mean -0.468 s, sd 0.163 s). None disables the feedback.
+LANDING_FB_LEAD_S: float | None = -0.47
+LANDING_FB_GAIN = 0.2
+
 
 class CosineTrajectoryShaper:
     """
@@ -77,6 +86,21 @@ class CosineTrajectoryShaper:
         b_hi = self.corridor.comfort_braking_max if self.corridor.comfort_braking_max < b_phys_cap else b_phys_cap
         b_lo = 0.50 if 0.50 < b_hi else b_hi
         return b_lo if b_req < b_lo else (b_hi if b_req > b_hi else float(b_req))
+
+    def landing_zone_envelope(self, x_pos: float, b_env: float) -> float:
+        """Landing reference ceiling at x_pos: the speed limit there and the braking curve (rate b_env) to every
+        lower limit that starts before the stop, each minus 0.02 m/s. The landing brakes for the stop only, so a
+        lower limit inside the final braking would otherwise be passed too fast."""
+        v_env = self.corridor.get_speed_limit(x_pos) - 0.02
+        x_stop = self.corridor.station_x_m
+        for z in self.corridor.speed_zones:
+            if x_pos < z.x_start < x_stop:
+                v_z = z.v_limit_mps - 0.02
+                if v_z < v_env:
+                    v_b = math.sqrt(v_z * v_z + 2.0 * b_env * (z.x_start - x_pos))
+                    if v_b < v_env:
+                        v_env = v_b
+        return v_env
 
     @staticmethod
     def invert_cosine_distance_phase(rem_ratio: float) -> float:
@@ -405,6 +429,9 @@ class CosineTrajectoryShaper:
                 v_stop_env = math.sqrt(max(0.0, 2.0 * b_phys_stop * max(0.0, sim_rem)))
                 if v_i > v_stop_env:
                     v_i = v_stop_env
+                v_lim_i = self.landing_zone_envelope(x_curr + rem_dist_now - sim_rem, b_phys_stop)
+                if v_i > v_lim_i:
+                    v_i = v_lim_i
                 if rem_dist_now <= 0.03 or sim_rem <= 0.03 or u_i >= 0.999:
                     v_i = 0.0
                 v_pos = v_i if v_i > 0.0 else 0.0
@@ -538,6 +565,7 @@ class CosineTrajectoryShaper:
         # Trigger landing when train reaches the dynamic braking spot
         if (not self.in_landing) and (x_curr >= x_brake_now - 0.5 * v_curr * dt) and (rem_dist_now < 450.0):
             self.in_landing = True
+            self._mid = None
             self.x_brake_dynamic = float(x_curr)
             self.v_entry_ref = float(max(1.0, v_curr))
             self.dx_land_ref = float(max(1.0, rem_dist_now))
@@ -559,6 +587,22 @@ class CosineTrajectoryShaper:
                 b_min_ref = 0.50 if 0.50 < b_cap else b_cap
                 self.b_peak_ref = b_min_ref if bp_raw < b_min_ref else (b_cap if bp_raw > b_cap else float(bp_raw))
                 self.t_land_ref = float((pi_val * self.v_entry_ref) / (2.0 * self.b_peak_ref))
+            if getattr(self, "_mid", 0) is None and u_now >= 0.5:
+                # diagnostic for the calibration of LANDING_FB_LEAD_S: (time, landing time left by the curve) at mid-landing
+                self._mid = (float(t_curr), float((1.0 - u_now) * self.t_land_ref))
+            if LANDING_FB_LEAD_S is not None and u_now < 0.85 and v_curr > 0.6:
+                t_goal = self.corridor.deadline_s - t_curr - LANDING_FB_LEAD_S   # landing time left to arrive on time
+                if t_goal > 1.0:
+                    b_cap_fb = self.feasible_comfort_braking(self.corridor.comfort_braking_max, d_wind_hat)
+                    b_lo_fb = 0.50 if 0.50 < b_cap_fb else b_cap_fb
+                    # half-cosine landing over the remaining phase: time left = (1 - u) * 2 dx / v_entry
+                    v_e_tgt = (1.0 - u_now) * 2.0 * self.dx_land_ref / t_goal
+                    v_e_lo = math.sqrt(4.0 * b_lo_fb * self.dx_land_ref / pi_val)
+                    v_e_hi = math.sqrt(4.0 * b_cap_fb * self.dx_land_ref / pi_val)
+                    v_e_tgt = v_e_lo if v_e_tgt < v_e_lo else (v_e_hi if v_e_tgt > v_e_hi else v_e_tgt)
+                    self.v_entry_ref += LANDING_FB_GAIN * (v_e_tgt - self.v_entry_ref)
+                    self.b_peak_ref = float((pi_val * (self.v_entry_ref ** 2)) / (4.0 * self.dx_land_ref))
+                    self.t_land_ref = float((pi_val * self.v_entry_ref) / (2.0 * self.b_peak_ref))
 
             b_phys_stop = max(0.36, self.max_service_braking_est * 0.94 - max(0.0, d_wind_hat))
             if self.stop_comfort_cap is not None and b_phys_stop > self.stop_comfort_cap:
@@ -572,6 +616,9 @@ class CosineTrajectoryShaper:
                 v_stop_env = math.sqrt(max(0.0, 2.0 * b_phys_stop * max(0.0, sim_rem)))
                 if v_cos_i > v_stop_env:
                     v_cos_i = v_stop_env
+                v_lim_i = self.landing_zone_envelope(x_curr + rem_dist_now - sim_rem, b_phys_stop)
+                if v_cos_i > v_lim_i:
+                    v_cos_i = v_lim_i
                 if rem_dist_now <= 0.03 or sim_rem <= 0.03 or u_i >= 0.999:
                     v_cos_i = 0.0
                 v_cos_pos = v_cos_i if v_cos_i > 0.0 else 0.0
