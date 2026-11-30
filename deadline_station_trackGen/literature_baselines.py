@@ -35,6 +35,7 @@ import torch.nn as nn
 import torch.optim as optim
 
 from railroad_corridor import generate_multi_station_scenario
+import zone_mix as _ZMIX
 
 CKPT_DIR = Path(__file__).resolve().parent / "checkpoints"
 
@@ -68,7 +69,7 @@ def training_scenario(journeys_seed: int, j: int) -> dict:
     """Training journey j (0..1199) of the PPO pilots' protocol for training seed journeys_seed: the same journeys in
     the same order as train_pure_ppo_cosine_pilot (epoch j // 3 + 1, batch j % 3; the third of each epoch extreme)."""
     epoch, b = j // 3 + 1, j % 3
-    return generate_multi_station_scenario(
+    return _ZMIX.training_journey(
         seed=journeys_seed * 1000 + epoch * 53 + b * 17, n_legs=0, wind_mode="mixed",
         allow_infeasible_breaks=False, extreme_noise=(b == 2),
     )
@@ -83,7 +84,7 @@ VAL_EVERY_JOURNEYS = 15
 def validation_scenarios(journeys_seed: int = 42) -> list[dict]:
     """The 6 validation journeys of training seed journeys_seed, as in train_pure_ppo_cosine_pilot."""
     return [
-        generate_multi_station_scenario(seed=70000 + journeys_seed * 13 + i * 31, n_legs=0, wind_mode="mixed",
+        _ZMIX.training_journey(seed=70000 + journeys_seed * 13 + i * 31, n_legs=0, wind_mode="mixed",
                                         allow_infeasible_breaks=False, extreme_noise=(i % 2 == 1))
         for i in range(6)
     ]
@@ -165,8 +166,8 @@ def solve_qp_ipm(P, q, C, d, G, h, lb=None, ub=None, iters: int = 30, tol: float
         min 0.5 x'Px + q'x   s.t.  C x = d,  G x <= h,  lb <= x <= ub.
     Simple bounds are kept as diagonal barrier terms (never as dense rows), so each iteration costs one
     (n+me) symmetric KKT factorisation reused for predictor and corrector.  With `budget_s` the solver is
-    anytime: it stops at the wall-clock budget and returns its last (interior) iterate.  Returns (x, converged)."""
-    t_end = deadline if deadline is not None else (None if budget_s is None else time.perf_counter() + budget_s)
+    anytime: it stops at the CPU-time budget of the calling thread and returns its last (interior) iterate.  Returns (x, converged)."""
+    t_end = deadline if deadline is not None else (None if budget_s is None else time.thread_time() + budget_s)
     n, me = P.shape[0], C.shape[0]
     lb = np.full(n, -np.inf) if lb is None else lb
     ub = np.full(n, np.inf) if ub is None else ub
@@ -226,7 +227,7 @@ def solve_qp_ipm(P, q, C, d, G, h, lb=None, ub=None, iters: int = 30, tol: float
         if mu < tol * mu0 and res < 1e-6 * (1.0 + np.max(np.abs(hf))):
             converged = True
             break
-        if t_end is not None and time.perf_counter() > t_end:
+        if t_end is not None and time.thread_time() > t_end:
             # Escape: accept the iterate only if it is already converged to a looser tolerance.
             converged = bool(mu < 1e-3 * mu0 and res < 1e-4 * (1.0 + np.max(np.abs(hf))))
             break
@@ -337,7 +338,7 @@ class _QPBuilder:
         h = np.concatenate([hi[up], -lo[dn], extra_h])
         Pu = T.T @ P @ T
         qu = T.T @ (P @ t0 + q)
-        if deadline is not None and time.perf_counter() >= deadline:
+        if deadline is not None and time.thread_time() >= deadline:
             raise PlannerTimeout()
         u, self.converged = solve_qp_ipm(Pu, qu, A[eq], lo[eq], G, h, lb_u, ub_u, iters=iters, budget_s=budget_s,
                                          deadline=deadline)
@@ -441,7 +442,7 @@ class XiaoConvexSHMPCPilot:
         return sol, iE, iP
 
     def act(self, env, obs) -> np.ndarray:
-        t_end = time.perf_counter() + self.budget_s      # hard escape for the whole call (build + solve)
+        t_end = time.thread_time() + self.budget_s      # hard escape for the whole call (build + solve)
         cor = env.corridor
         x0, v0 = env.x_curr, max(0.0, env.v_meas)
         S = cor.station_x_m - x0
@@ -461,7 +462,7 @@ class XiaoConvexSHMPCPilot:
         self.calls += 1
         sol = None
         for it in range(n_iter):
-            if it > 0 and t_end - time.perf_counter() < 5e-4:
+            if it > 0 and t_end - time.thread_time() < 5e-4:
                 break
             try:
                 sol_it, iE, iP = self._solve_once(env, s_nodes, v_lin, v0, T_rem, deadline=t_end)
@@ -536,7 +537,7 @@ class ZhongPseudospectralMPCPilot:
         return [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
 
     def act(self, env, obs) -> np.ndarray:
-        t_end = time.perf_counter() + self.budget_s      # hard escape for the whole call (build + solve)
+        t_end = time.thread_time() + self.budget_s      # hard escape for the whole call (build + solve)
         cor = env.corridor
         x0, v0 = env.x_curr, max(0.0, env.v_meas)
         x_rem = cor.station_x_m - x0
@@ -1205,7 +1206,8 @@ def esmedrl_refine(env, v_cmd: float, a_start: float, b_land: float, v_feas: flo
 def train_esmedrl(name: str, emulator, n_journeys: int = N_TRAIN_JOURNEYS, seed: int = 31,
                   val_every: int = VAL_EVERY_JOURNEYS, log=print, lam_max: float = float("inf"), journeys_seed: int = 42):
     """Maximum-entropy actor-critic (SAC, automatic temperature) on the LossScore reward, with Lagrange
-    multipliers on the speed, acceleration and jerk violations (dual ascent towards zero violations).
+    multipliers on the speed, acceleration and jerk violations (dual ascent towards a budget of one violating step
+    per leg, split over the three limits).
     lam_max caps the multipliers (default: uncapped, as in the method)."""
     from dynamic_railroad_mpc import MPCTransitionRailroadEnv
     from railroad_corridor import RailroadCorridor
