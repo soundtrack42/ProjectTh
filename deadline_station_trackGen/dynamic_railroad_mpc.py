@@ -87,6 +87,10 @@ MASS_KF_WIND_Q = 0.024
 PILOT_COASTING = False
 # Proposed pilots decode (a_start, b_land) inside the shield's comfort limits (checkpoints trained with it).
 COMFORT_ACTION_BOUND = True
+# Hard action bounds of the proposed pilots (methods 2-7): the decoded cruise speed is capped at the ceiling minus the
+# shield's 99% band, and (a_start, b_land) at the comfort limits. ELECT_HARD_BOUNDS=0 removes both (study: the shield
+# and the reference filter then enforce the limits alone); literature pilots keep their decoding.
+HARD_ACTION_BOUNDS = os.environ.get("ELECT_HARD_BOUNDS", "1") != "0"
 
 # Centre of the departure/shift-up acceleration rate decoded from the pilot action (a_start = centre + 0.22 a1)
 # for the proposed PPO methods (2-7); literature pilots always use 0.96. Default 0.96 (pilots trained with it).
@@ -157,6 +161,7 @@ class MPCTransitionRailroadEnv:
         self.use_cosine_shaper = bool(use_cosine_shaper)
         # Comfort-consistent bound on the decoded (a_start, b_land); set for the proposed PPO pilots (methods 2-7).
         self.comfort_action_bound = False
+        self.hard_bounds = True   # False only for the proposed pilots when HARD_ACTION_BOUNDS is off
         # Training-reward weight of the per-step specific energy (training only; evaluation uses LossScore).
         self.rew_energy_w = 0.35
         # Eco governor: external operator between pilot and shield (eco_governor.py), None = off. By default the
@@ -885,12 +890,12 @@ class MPCTransitionRailroadEnv:
         # Tube-tightened action bound: the same 99% scissor radius z * sigma_tube that the shield certifies,
         # so the decoded command never violates the order-1 speed margin by construction:
         r99_nom = (self.traj_shield.cfg.z_sigma * self.sigma_tube) if self.traj_shield is not None else 0.0
-        v_cap = max(1.5, ceil_fn(self.x_curr, b_land_cos) - r99_nom)
+        v_cap = max(1.5, ceil_fn(self.x_curr, b_land_cos) - r99_nom) if self.hard_bounds else float("inf")
 
         # Action[0] = 0.0 corresponds to naive pace; Action[0] in [-1, 1] gives full +-3.80 m/s authority
         v_raw = v_naive + 3.80 * a0
         v_cmd_rl = 1.5 if v_raw < 1.5 else (v_cap if v_raw > v_cap else v_raw)
-        if self.comfort_action_bound:
+        if self.comfort_action_bound and self.hard_bounds:
             # Comfort-consistent action bound (proposed pilots, training and evaluation): the decoded rates stay
             # inside the same order-2 comfort limits the UCB-DMPS shield certifies (ramp-specific caps for shifts
             # > 1.85 m/s), so the shield never clamps the departure ramp intermittently (stalled ramp -> lost time
@@ -1747,6 +1752,7 @@ def train_pure_ppo_cosine_pilot(
     env.rew_ontrack_w = float(ontrack_w)
     env.a_start_center = float(a_start_center)
     env.comfort_action_bound = bool(comfort_bound)
+    env.hard_bounds = HARD_ACTION_BOUNDS if comfort_bound else True
     env.rew_energy_w = float(energy_w)
     policy = CosineTrajectoryRLPolicy(obs_dim=env.obs_dim, act_dim=env.act_dim, hidden_dim=64)
     if init_state is not None:
@@ -1989,6 +1995,7 @@ def evaluate_multi_station_journey(
         if mode in ("RL_LEARNED", "RL_FREE_LEARNED"):
             env.a_start_center = OUR_A_START_CENTER
             env.comfort_action_bound = COMFORT_ACTION_BOUND
+            env.hard_bounds = HARD_ACTION_BOUNDS
         if mode in ("RL_LEARNED", "RL_FREE_LEARNED"):
             if ECO_CONFIG is not None:      # user / vehicle-specific eco governor (--eco-config)
                 if ECO_CONFIG is not False and ECO_CONFIG.adaptive:
@@ -2076,6 +2083,11 @@ def evaluate_multi_station_journey(
         all_step_us.extend([m["step_us"] for m in leg_micro])
 
         all_total_us.extend([m["total_step_us"] for m in leg_micro])
+        if os.environ.get("ELECT_DUMP_STEPS"):   # optional raw step-time dump (latency audit)
+            with open(os.environ["ELECT_DUMP_STEPS"], "a") as _f:
+                for m in leg_micro:
+                    _f.write(f"{mode},{shield_mode},{int(m.get('is_macro_entry', False))},{int(m.get('shield_intervened', False))},"
+                             f"{m['step_us']:.2f},{m.get('emu_us', 0.0):.2f},{m.get('pol_us', 0.0):.2f},{m.get('sh_us', 0.0):.2f},{m['total_step_us']:.2f}\n")
 
         for m in leg_micro:
             sp_cand = {
@@ -2826,6 +2838,14 @@ def main():
         lit_factories = load_literature_pilots(emulator, train_if_missing=True)
         lit_factories.update(load_extra_literature_pilots(emulator, train_if_missing=True))
         method_specs.extend((nm, "LIT_PILOT", None) for nm in lit_factories)
+    if os.environ.get("ELECT_GUIDELINE", "0") == "1":   # study: global DP guideline + local corrections
+        from guideline_planner import guideline_factories
+        _gf = guideline_factories()
+        lit_factories.update(_gf)
+        method_specs.extend((nm, "LIT_PILOT", None) for nm in _gf)
+    if os.environ.get("ELECT_ONLY_METHODS"):   # study: run only these method numbers (e.g. "9,10")
+        _keep = {int(s) for s in os.environ["ELECT_ONLY_METHODS"].split(",")}
+        method_specs = [ms for ms in method_specs if int(ms[0].split(".")[0]) in _keep]
 
     agg_results = {name: [] for name, _, _ in method_specs}
     scenarios_list = []

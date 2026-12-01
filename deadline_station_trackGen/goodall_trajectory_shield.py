@@ -35,6 +35,10 @@ from railroad_corridor import RailroadCorridor, generate_disjoint_wind_events
 from cosine_trajectory_shaper import CosineTrajectoryShaper
 
 
+# ELECT_SHIELD_DEADLINE=0: the deadline margin h_4 never fails (study of the deadline as a shield property).
+SHIELD_DEADLINE = __import__("os").environ.get("ELECT_SHIELD_DEADLINE", "1") != "0"
+
+
 @dataclass
 class TrajectoryShieldConfig:
     mode: str = "mps_rollout"               # "switch", "cbf_opt", or "mps_rollout" (Contract-DMPS)
@@ -509,6 +513,8 @@ class GoodallTrajectoryShield:
             rho_T = min(rho_T, 0.65)
         else:
             h_deadline = (self.cfg.deadline_time_tol_s - dt_proj_err) * (v_sq / max(300.0, x_rem))
+        if not SHIELD_DEADLINE:   # study: shield enforces speed, acceleration and jerk only (phi_4 never triggers)
+            h_deadline, rho_T = 0.50, 0.0
 
         # 6. MPC Tracking Saturation Reference
         mpc_lag_err = abs(v_obs - env.shaper.ramp_v_goal) if env.shaper.ramp_u_phase >= 0.99 else 0.0
