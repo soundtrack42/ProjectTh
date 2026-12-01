@@ -5,10 +5,10 @@ __pycache__/
 *.json
 *.csv
 *.pt
-docs/
-*.pt
 *.tex
 *.pdf
+*.sh
+docs/
 data/
 data_injected/
 checkpoints/    
@@ -25,3 +25,4 @@ archive/
 results/
 repro/
 checkpoints/history/
+rail_rl_env/
