@@ -1,0 +1,3 @@
+Kouzoupis, Pendharkar & Corman (2023), TTOBench, SN Oper. Res. Forum 4; github.com/dkouzoup/TTOBench@419fc08, BSD 2-Clause
+https://codeload.github.com/dkouzoup/TTOBench/zip/419fc08b638ebf9af867178a14ee1b7ad8315843
+Per-file SHA-256 verified on install.

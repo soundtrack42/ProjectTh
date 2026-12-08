@@ -1,0 +1,234 @@
+[
+ {
+  "regime": "Storm",
+  "date": "2020-11-02",
+  "train_number": 50,
+  "hub": "Vaasa",
+  "ep": 1,
+  "seed": 9029,
+  "n_legs": 3,
+  "worst_leg_value": 27.7,
+  "metric": "wind_gust_ms",
+  "leg_values": [
+   27.7,
+   26.5,
+   25.1
+  ]
+ },
+ {
+  "regime": "Storm",
+  "date": "2020-09-17",
+  "train_number": 465,
+  "hub": "Tampere",
+  "ep": 3,
+  "seed": 9087,
+  "n_legs": 1,
+  "worst_leg_value": 25.0,
+  "metric": "wind_gust_ms",
+  "leg_values": [
+   25.0
+  ]
+ },
+ {
+  "regime": "Storm",
+  "date": "2020-11-19",
+  "train_number": 5,
+  "hub": "Helsinki",
+  "ep": 5,
+  "seed": 9145,
+  "n_legs": 2,
+  "worst_leg_value": 28.4,
+  "metric": "wind_gust_ms",
+  "leg_values": [
+   28.4,
+   28.4
+  ]
+ },
+ {
+  "regime": "Rain",
+  "date": "2023-07-28",
+  "train_number": 488,
+  "hub": "Seinajoki",
+  "ep": 7,
+  "seed": 9203,
+  "n_legs": 2,
+  "worst_leg_value": 5.1,
+  "metric": "rain_mm",
+  "leg_values": [
+   3.6,
+   5.1
+  ]
+ },
+ {
+  "regime": "Rain",
+  "date": "2020-06-30",
+  "train_number": 9936,
+  "hub": "Lahti",
+  "ep": 9,
+  "seed": 9261,
+  "n_legs": 1,
+  "worst_leg_value": 6.1,
+  "metric": "rain_mm",
+  "leg_values": [
+   6.1
+  ]
+ },
+ {
+  "regime": "Rain",
+  "date": "2023-08-28",
+  "train_number": 9,
+  "hub": "Helsinki",
+  "ep": 11,
+  "seed": 9319,
+  "n_legs": 4,
+  "worst_leg_value": 10.2,
+  "metric": "rain_mm",
+  "leg_values": [
+   10.2,
+   10.2,
+   6.5,
+   0.3
+  ]
+ },
+ {
+  "regime": "Snow",
+  "date": "2021-01-12",
+  "train_number": 1,
+  "hub": "Helsinki",
+  "ep": 13,
+  "seed": 9377,
+  "n_legs": 2,
+  "worst_leg_value": 0.98,
+  "metric": "snow_cm",
+  "leg_values": [
+   0.98,
+   0.77
+  ]
+ },
+ {
+  "regime": "Snow",
+  "date": "2023-10-31",
+  "train_number": 461,
+  "hub": "Tampere",
+  "ep": 15,
+  "seed": 9435,
+  "n_legs": 1,
+  "worst_leg_value": 1.68,
+  "metric": "snow_cm",
+  "leg_values": [
+   1.68
+  ]
+ },
+ {
+  "regime": "Snow",
+  "date": "2024-12-14",
+  "train_number": 475,
+  "hub": "Tampere",
+  "ep": 17,
+  "seed": 9493,
+  "n_legs": 2,
+  "worst_leg_value": 1.05,
+  "metric": "snow_cm",
+  "leg_values": [
+   1.05,
+   0.91
+  ]
+ },
+ {
+  "regime": "Cold",
+  "date": "2026-01-10",
+  "train_number": 22,
+  "hub": "Rovaniemi",
+  "ep": 19,
+  "seed": 9551,
+  "n_legs": 1,
+  "worst_leg_value": -33.3,
+  "metric": "temp_c",
+  "leg_values": [
+   -33.3
+  ]
+ },
+ {
+  "regime": "Cold",
+  "date": "2017-01-05",
+  "train_number": 22,
+  "hub": "Rovaniemi",
+  "ep": 21,
+  "seed": 9609,
+  "n_legs": 2,
+  "worst_leg_value": -33.3,
+  "metric": "temp_c",
+  "leg_values": [
+   -33.3,
+   -31.5
+  ]
+ },
+ {
+  "regime": "Cold",
+  "date": "2024-01-04",
+  "train_number": 763,
+  "hub": "Joensuu",
+  "ep": 23,
+  "seed": 9667,
+  "n_legs": 5,
+  "worst_leg_value": -34.2,
+  "metric": "temp_c",
+  "leg_values": [
+   -30.1,
+   -29.9,
+   -30.2,
+   -31.7,
+   -34.2
+  ]
+ },
+ {
+  "regime": "Heat",
+  "date": "2019-07-28",
+  "train_number": 9,
+  "hub": "Helsinki",
+  "ep": 25,
+  "seed": 9725,
+  "n_legs": 1,
+  "worst_leg_value": 31.3,
+  "metric": "temp_c",
+  "leg_values": [
+   31.3
+  ]
+ },
+ {
+  "regime": "Heat",
+  "date": "2018-07-17",
+  "train_number": 126,
+  "hub": "Oulu",
+  "ep": 27,
+  "seed": 9783,
+  "n_legs": 5,
+  "worst_leg_value": 31.5,
+  "metric": "temp_c",
+  "leg_values": [
+   30.3,
+   29.2,
+   30.2,
+   31.3,
+   31.5
+  ]
+ },
+ {
+  "regime": "Heat",
+  "date": "2021-07-15",
+  "train_number": 325,
+  "hub": "Lahti",
+  "ep": 29,
+  "seed": 9841,
+  "n_legs": 5,
+  "worst_leg_value": 31.0,
+  "metric": "temp_c",
+  "leg_values": [
+   30.4,
+   30.1,
+   30.1,
+   30.9,
+   31.0
+  ]
+ }
+]

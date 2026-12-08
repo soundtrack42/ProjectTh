@@ -2837,6 +2837,9 @@ def main():
         print("\n=== 2c. Loading Literature Baselines 9-18 (RelatedWork_Survey.tex) ===", flush=True)
         lit_factories = load_literature_pilots(emulator, train_if_missing=True)
         lit_factories.update(load_extra_literature_pilots(emulator, train_if_missing=True))
+        if os.environ.get("ELECT_NEW_LIT", "0") == "1":   # baselines 19+ (added 2026-12-02), checkpoints required
+            from literature_baselines import load_new_literature_pilots
+            lit_factories.update(load_new_literature_pilots(emulator))
         method_specs.extend((nm, "LIT_PILOT", None) for nm in lit_factories)
     if os.environ.get("ELECT_GUIDELINE", "0") == "1":   # study: global DP guideline + local corrections
         from guideline_planner import guideline_factories

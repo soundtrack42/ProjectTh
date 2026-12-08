@@ -1419,3 +1419,250 @@ def load_extra_literature_pilots(emulator, train_if_missing: bool = True, log=pr
         act.eval()
         out[nm] = (lambda act=act, nm=nm, filt=filt: PolicyPilot(nm, act, pilot_filter=filt))
     return out
+
+
+# ===========================================================================
+# 19. Liu J., Wang Y. et al. (2025), Electronics 14(24):4939, "Energy-Efficient Train Control Based on Energy
+#     Consumption Estimation Model and Deep Reinforcement Learning" (BP-DDPG).
+#   - BP neural network energy model (7 inputs -> traction energy of one uniform-acceleration segment), trained on
+#     samples of the identified resistance model and the train dynamics equation, with N(0, 0.1^2) label noise;
+#     its output is the energy term of the reward.  Inputs here: mass, gradient, curvature, running length, v, v_next
+#     (the tunnel-length input is dropped: the benchmark has no tunnel resistance).  Hidden 100-400-100, LeakyReLU,
+#     Adam lr 5e-3, MSE.
+#   - DDPG on the state [m, X, v, t_remaining] with one continuous acceleration action in [A_min, A_max]; actor and
+#     critic hidden 60-1000-60 (ReLU; Tanh / linear output), lr 1e-3, gamma 1.0, tau 0.1, replay 2000, batch 500,
+#     Gaussian exploration sigma 0.3.
+#   - Safety shielding (eq. 14): if the remaining time is not above the minimum running time T_min (fastest
+#     profile from here), the acceleration is raised by 0.5 U(0, A_max - A_min) (its mean at evaluation).
+#   - Reward (eqs. 15-16): 1 - dE if t_rem > T_min; -dE if T_min - 50 s <= t_rem <= T_min; -0.5 - dE otherwise;
+#     per 50 m segment covered; at the last step -dE - 0.1 min(|t_err|, 100) (the extracted text reads "max", which would make the term a
+#     constant; min is the bounded penalty the text describes).
+#   Interface: the acceleration over one 4 s macro step becomes the cruise setpoint v + 4 a (rate |a| within the
+#   shaper's comfort range); speed limits are enforced by the shared ceiling, as for every pilot.
+# ===========================================================================
+BPDDPG_NAME = "19. Liu (2025) BP-DDPG (Energy Model + DDPG)"
+BPDDPG_A_MIN, BPDDPG_A_MAX = -0.90, 1.18
+BPDDPG_SEG_M = 50.0   # the paper's decision steps are space segments of 10-100 m; our 4 s macro steps are not, so the
+                      # per-step state terms are counted per 50 m covered (a per-time bonus would reward driving slowly)
+BPDDPG_R_SCALE = 20.0       # reward scaling (stabilisation, not in the paper)
+BPDDPG_TERM_W = float(os.environ.get("BPDDPG_TERM_W", "0.1"))    # end-of-leg |schedule error| weight
+BPDDPG_ENV_REW = float(os.environ.get("BPDDPG_ENV_REW", "1"))    # weight of the shared env reward (as methods 13-18)
+BPDDPG_UPDATE_EVERY = 4    # one gradient update every 4 env steps
+_BP_IN_LO = np.array([40.0, -30.0, 0.0, 10.0, 0.0, 0.0], dtype=np.float32)     # t, permille, 1000/R, m, m/s, m/s
+_BP_IN_HI = np.array([400.0, 30.0, 2.0, 100.0, 22.0, 22.0], dtype=np.float32)
+
+
+class BPEnergyNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(6, 100), nn.LeakyReLU(), nn.Linear(100, 400), nn.LeakyReLU(),
+                                 nn.Linear(400, 100), nn.LeakyReLU(), nn.Linear(100, 1))
+
+    def forward(self, z):
+        return self.net(z).squeeze(-1)
+
+    def kwh(self, m_t, grade_pm, curv, L, v0, v1) -> float:
+        z = (np.array([m_t, grade_pm, curv, L, v0, v1], dtype=np.float32) - _BP_IN_LO) / (_BP_IN_HI - _BP_IN_LO)
+        with torch.no_grad():
+            return max(0.0, float(self(torch.as_tensor(z))))
+
+
+def _bp_math_energy_kwh(m_t, grade_pm, curv, L, v0, v1, ph_ref):
+    """Math model the BP net is trained on: uniform acceleration v0 -> v1 over L metres, identified Davis resistance
+    (per 4-car unit, scaled with mass), grade and curve forces, traction energy at a constant 0.9 efficiency."""
+    M = m_t * 1000.0
+    s = M / 85000.0
+    a = (v1 ** 2 - v0 ** 2) / (2.0 * L)
+    vm = 0.5 * (v0 + v1)
+    res = ph_ref.A * vm ** 2 + s * (ph_ref.B * vm + ph_ref.C)
+    F = M * (1.0 + ph_ref.gamma) * a + res + M * 9.81 * grade_pm / 1000.0 + M * 9.81 * curv / 1000.0
+    return np.maximum(F, 0.0) * L / 0.9 / 3.6e6
+
+
+def train_bp_energy_model(seed: int = 0, n: int = 200000, iters: int = 4000, log=print) -> BPEnergyNet:
+    from havaei_generalizing_rl import NonlinearTrainPhysics
+    ph = NonlinearTrainPhysics()
+    rng = np.random.default_rng(seed)
+    X = rng.uniform(_BP_IN_LO, _BP_IN_HI, size=(n, 6)).astype(np.float32)
+    X[:, 5] = np.clip(X[:, 4] + rng.uniform(-6.0, 6.0, n), 0.0, 22.0)
+    y = _bp_math_energy_kwh(X[:, 0], X[:, 1], X[:, 2], X[:, 3], X[:, 4], X[:, 5], ph)
+    y = (y + rng.normal(0.0, 0.1, n)).astype(np.float32)             # label noise N(0, 0.1^2) kWh, as in the paper
+    Z = torch.as_tensor((X - _BP_IN_LO) / (_BP_IN_HI - _BP_IN_LO)); Y = torch.as_tensor(y)
+    torch.manual_seed(seed)
+    net = BPEnergyNet()
+    opt = optim.Adam(net.parameters(), lr=5e-3)
+    sched = optim.lr_scheduler.StepLR(opt, 1500, 0.3)
+    for it in range(iters):
+        idx = torch.randint(0, n, (1000,))
+        loss = nn.functional.mse_loss(net(Z[idx]), Y[idx])
+        opt.zero_grad(); loss.backward(); opt.step(); sched.step()
+    with torch.no_grad():
+        mae = float((net(Z[:20000]) - Y[:20000]).abs().mean())
+    log(f"  [BP energy model] test MAE {mae:.4f} kWh (segment energy mean {float(Y.mean()):.3f} kWh)")
+    return net.eval()
+
+
+def load_bp_energy_model(log=print) -> BPEnergyNet:
+    p = CKPT_DIR / "lit_bpddpg_energy.pt"
+    if p.exists():
+        net = BPEnergyNet(); net.load_state_dict(torch.load(str(p), map_location="cpu")); return net.eval()
+    net = train_bp_energy_model(log=log)
+    torch.save(net.state_dict(), str(p))
+    return net
+
+
+class BPDDPGActor(nn.Module):
+    """Actor on the paper's state [m, X, v, t_rem] (taken from the shared observation: mass, position fraction,
+    speed, remaining time)."""
+    IDX = [14, 0, 3, 2]
+
+    def __init__(self, hidden=(60, 1000, 60), out_act=True):
+        super().__init__()
+        h1, h2, h3 = hidden
+        layers = [nn.Linear(4, h1), nn.ReLU(), nn.Linear(h1, h2), nn.ReLU(), nn.Linear(h2, h3), nn.ReLU(), nn.Linear(h3, 1)]
+        if out_act:
+            layers.append(nn.Tanh())
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, o):
+        return self.net(o[..., self.IDX])
+
+
+class BPDDPGCritic(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(5, 60), nn.ReLU(), nn.Linear(60, 1000), nn.ReLU(), nn.Linear(1000, 60),
+                                 nn.ReLU(), nn.Linear(60, 1))
+
+    def forward(self, o, a):
+        return self.net(torch.cat([o[..., BPDDPGActor.IDX], a], dim=-1)).squeeze(-1)
+
+
+def _bp_t_min(env) -> float:
+    return env.estimate_remaining_time_at_speed(17.8, BPDDPG_A_MAX, 0.78)
+
+
+def _bp_accel(u: float) -> float:
+    return BPDDPG_A_MIN + 0.5 * (float(u) + 1.0) * (BPDDPG_A_MAX - BPDDPG_A_MIN)
+
+
+def _bp_shield(env, acc: float, rng=None) -> float:
+    """Eq. 14: raise the acceleration when the remaining time is not above the minimum running time."""
+    t_rem = env.corridor.deadline_s - env.t_curr
+    if env.shaper.in_landing or t_rem > _bp_t_min(env):
+        return acc
+    bump = 0.5 * (rng.uniform(0.0, BPDDPG_A_MAX - BPDDPG_A_MIN) if rng is not None else 0.5 * (BPDDPG_A_MAX - BPDDPG_A_MIN))
+    return min(BPDDPG_A_MAX, acc + bump)
+
+
+def _bp_encode(env, acc: float) -> np.ndarray:
+    v_t = max(1.5, env.v_meas + 4.0 * acc)
+    a_st = _clip(abs(acc), 0.74, 1.18) if acc > 0.0 else 0.96
+    return encode_action(env, v_t, a_st, 0.78)
+
+
+class BPDDPGPilot:
+    name = BPDDPG_NAME
+
+    def __init__(self, actor):
+        self.actor = actor
+
+    def reset_leg(self, env) -> None:
+        env.pilot_filter = None
+
+    def act(self, env, obs) -> np.ndarray:
+        with torch.no_grad():
+            u = float(self.actor(torch.as_tensor(obs, dtype=torch.float32))[0])
+        return _bp_encode(env, _bp_shield(env, _bp_accel(u)))
+
+
+def train_bpddpg(name: str, emulator, n_journeys: int = N_TRAIN_JOURNEYS, seed: int = 51,
+                 val_every: int = VAL_EVERY_JOURNEYS, journeys_seed: int = 42, log=print):
+    from dynamic_railroad_mpc import MPCTransitionRailroadEnv
+    from railroad_corridor import RailroadCorridor
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    bp = load_bp_energy_model(log=log)
+    env = MPCTransitionRailroadEnv(corridor=RailroadCorridor(), traj_shield=None, emulator=emulator)
+    actor, critic = BPDDPGActor(), BPDDPGCritic()
+    actor_t, critic_t = copy.deepcopy(actor), copy.deepcopy(critic)
+    opt_a = optim.Adam(actor.parameters(), lr=1e-4)
+    opt_c = optim.Adam(critic.parameters(), lr=1e-3)
+    # Paper: gamma 1, tau 0.1, buffer 2000, batch 500, update every step. Standard DDPG stabilisation added because
+    # the undiscounted, unscaled return drove the actor's tanh into saturation (policy frozen after ~30 journeys):
+    # gamma 0.99, reward / BPDDPG_R_SCALE, clipped targets, gradient-norm clipping, a small pre-tanh penalty, and
+    # one update every BPDDPG_UPDATE_EVERY steps (same 1,200-journey budget).
+    gamma, tau, cap, batch, sig = 0.99, 0.05, 2000, 500, 0.3
+    o_b = np.zeros((cap, 18), np.float32); a_b = np.zeros((cap, 1), np.float32); r_b = np.zeros(cap, np.float32)
+    o2_b = np.zeros((cap, 18), np.float32); d_b = np.zeros(cap, np.float32)
+    n_b, ptr, step_i = 0, 0, 0
+    q_lim = 2.0 / (1.0 - gamma)
+    t_wall = time.time()
+    val = validation_scenarios(journeys_seed)
+    pilot = BPDDPGPilot(actor)
+    best, best_sd = validation_loss(pilot, emulator, val), copy.deepcopy(actor.state_dict())
+    log(f"  [{name}] init val LossScore {best:.4f}")
+    for j in range(n_journeys):
+        for leg in training_scenario(journeys_seed, j)["legs"]:
+            obs = env.reset(corridor_override=leg["corridor"], wind_profile=leg["wind_profile"])
+            done = False
+            while not done:
+                with torch.no_grad():
+                    u = float(actor(torch.as_tensor(obs, dtype=torch.float32))[0])
+                u = float(np.clip(u + rng.normal(0.0, sig), -1.0, 1.0))
+                acc = _bp_shield(env, _bp_accel(u), rng)
+                u_exec = float(np.clip(2.0 * (acc - BPDDPG_A_MIN) / (BPDDPG_A_MAX - BPDDPG_A_MIN) - 1.0, -1.0, 1.0))
+                ph = env.physics
+                x0, v0 = env.x_curr, env.v_meas
+                grade_pm = 1000.0 * ph.grade_resistance(x0) / (ph.M * 9.81)
+                curv = 1000.0 * ph.curve_resistance(x0) / (ph.M * 9.81)
+                obs2, rew_env, done, info = env.step(_bp_encode(env, acc))
+                L = max(10.0, env.x_curr - x0)
+                dE = bp.kwh(env.mass_hat_kg / 1000.0, grade_pm, curv, min(100.0, L), v0, env.v_meas) * (L / min(100.0, L))
+                if done:
+                    r = -dE - BPDDPG_TERM_W * min(abs(float(info["schedule_error_s"])), 100.0)
+                else:
+                    t_rem, t_min = env.corridor.deadline_s - env.t_curr, _bp_t_min(env)
+                    c = 1.0 if t_rem > t_min else (0.0 if t_rem >= t_min - 50.0 else -0.5)
+                    r = c * (L / BPDDPG_SEG_M) - dE     # the paper's steps are space segments: one step per 50 m
+                o_b[ptr], a_b[ptr, 0], r_b[ptr], o2_b[ptr], d_b[ptr] = obs, u_exec, r / BPDDPG_R_SCALE + BPDDPG_ENV_REW * rew_env / 20.0, obs2, float(done)
+                ptr = (ptr + 1) % cap; n_b = min(n_b + 1, cap); step_i += 1
+                obs = obs2
+                if n_b >= batch and step_i % BPDDPG_UPDATE_EVERY == 0:
+                    idx = rng.integers(0, n_b, batch)
+                    o, aa, rr = torch.from_numpy(o_b[idx]), torch.from_numpy(a_b[idx]), torch.from_numpy(r_b[idx])
+                    o2, dd = torch.from_numpy(o2_b[idx]), torch.from_numpy(d_b[idx])
+                    with torch.no_grad():
+                        y = (rr + gamma * (1.0 - dd) * critic_t(o2, actor_t(o2))).clamp(-q_lim, q_lim)
+                    lc = nn.functional.mse_loss(critic(o, aa), y)
+                    opt_c.zero_grad(); lc.backward(); nn.utils.clip_grad_norm_(critic.parameters(), 1.0); opt_c.step()
+                    pre = actor.net[:-1](o[..., BPDDPGActor.IDX])
+                    la = -critic(o, torch.tanh(pre)).mean() + 1e-2 * (pre ** 2).mean()
+                    opt_a.zero_grad(); la.backward(); nn.utils.clip_grad_norm_(actor.parameters(), 1.0); opt_a.step()
+                    with torch.no_grad():
+                        for net, nt in ((actor, actor_t), (critic, critic_t)):
+                            for p, pt in zip(net.parameters(), nt.parameters()):
+                                pt.mul_(1.0 - tau).add_(tau * p)
+        if (j + 1) % val_every == 0 or j + 1 == n_journeys:
+            vl = validation_loss(pilot, emulator, val)
+            if vl <= best:
+                best, best_sd = vl, copy.deepcopy(actor.state_dict())
+            log(f"  [{name}] journey {j + 1}/{n_journeys} val LossScore {vl:.4f} (best {best:.4f}) [{(time.time() - t_wall) / 60:.1f} min]")
+    actor.load_state_dict(best_sd)
+    return actor, best
+
+
+def load_new_literature_pilots(emulator, train_if_missing: bool = False, log=print) -> dict:
+    """Baselines 19+ (added 2026-12-02); loaded only when their checkpoints exist (or ELECT_NEW_LIT=1 trains)."""
+    out = {}
+    p = CKPT_DIR / _ck("lit_bpddpg.pt")
+    if p.exists() or train_if_missing:
+        act = BPDDPGActor()
+        if p.exists():
+            act.load_state_dict(torch.load(str(p), map_location="cpu"))
+        else:
+            act, _ = train_bpddpg(BPDDPG_NAME, emulator, log=log)
+            torch.save(act.state_dict(), str(p))
+        act.eval()
+        out[BPDDPG_NAME] = (lambda act=act: BPDDPGPilot(act))
+    return out

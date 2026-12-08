@@ -26,3 +26,44 @@ results/
 repro/
 checkpoints/history/
 rail_rl_env/
+
+# --- Released for reproducibility (Report: "Reproducibility") ---
+# Benchmark scripts, trained checkpoints, real-line loaders, and cached track/weather data.
+!deadline_station_trackGen/repro/
+!deadline_station_trackGen/repro/**
+!deadline_station_trackGen/checkpoints/
+deadline_station_trackGen/checkpoints/*
+# PPO pilots, 3 seeds (repro/one_b4.sh) and the no-action-bounds ablation (App. nobounds); shield emulator
+!deadline_station_trackGen/checkpoints/best_ppo_cosine_pilot.pt
+!deadline_station_trackGen/checkpoints/best_ppo_free_pilot.pt
+!deadline_station_trackGen/checkpoints/best_base_cos_s7.pt
+!deadline_station_trackGen/checkpoints/best_base_cos_s77.pt
+!deadline_station_trackGen/checkpoints/best_base_free_s107.pt
+!deadline_station_trackGen/checkpoints/best_base_free_s142.pt
+!deadline_station_trackGen/checkpoints/best_base_*_nob.pt
+!deadline_station_trackGen/checkpoints/best_emulator.pt
+# learned literature baselines, 3 seeds each
+!deadline_station_trackGen/checkpoints/lit_cdq*.pt
+!deadline_station_trackGen/checkpoints/lit_esmedrl*.pt
+!deadline_station_trackGen/checkpoints/lit_ga_ddpg*.pt
+!deadline_station_trackGen/checkpoints/lit_shield_sarsa*.pt
+!deadline_station_trackGen/checkpoints/lit_srl_ietto*.pt
+!deadline_station_trackGen/checkpoints/lit_ssa_drl*.pt
+!deadline_station_trackGen/checkpoints/best_lit_eitop*.pt
+!deadline_station_trackGen/checkpoints/best_lit_sppo*.pt
+!deadline_station_trackGen/real_lines/
+!deadline_station_trackGen/real_lines/**
+!deadline_station_trackGen/historic_extreme_suite.json
+!deadline_station_trackGen/data/
+deadline_station_trackGen/data/*
+!deadline_station_trackGen/data/real_lines/
+!deadline_station_trackGen/data/real_lines/**
+!deadline_station_trackGen/data/vaquero/
+!deadline_station_trackGen/data/vaquero/**
+# never release these, even inside the folders above
+__pycache__/
+*.pyc
+# internal studies not in the report (kept locally)
+deadline_station_trackGen/guideline_planner.py
+deadline_station_trackGen/latency_robustness_study.py
+experiments/test_emulator_150_vs_linear.py

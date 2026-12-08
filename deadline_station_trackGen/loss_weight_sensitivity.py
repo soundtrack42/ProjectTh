@@ -1,6 +1,12 @@
-"""LossScore weight sensitivity (Appendix app:weights). Set C to the folder holding run{1,2,3}_{syn,real} benchmark outputs."""
-import csv, collections, numpy as np, itertools
-C="/tmp/claude-1000/-home-giorge-Desktop-ProjectTh/da189864-ada5-4cdd-ba02-15aaaeb1a83b/scratchpad/cnt5"
+"""LossScore weight sensitivity (Appendix app:weights).
+Usage: python loss_weight_sensitivity.py [RESULTS_DIR]   (default: results/bench4, as written by repro/bench4.sh)
+RESULTS_DIR holds run{1,2,3}_{syn,real}/, directly or in syn/ and real/ subfolders."""
+import csv, collections, numpy as np, itertools, os, sys
+C=sys.argv[1] if len(sys.argv)>1 else os.path.join(os.path.dirname(os.path.abspath(__file__)),"results","bench4")
+def _find(f):
+    for d in (C, os.path.join(C,"syn"), os.path.join(C,"real")):
+        if os.path.exists(os.path.join(d,f)): return os.path.join(d,f)
+    sys.exit(f"missing {f} under {C}")
 W0=np.array([1.0,15.0,2.0,0.025]); K=["abs_sched_err_s","abs_stop_err_m","step_smooth_cost","spec_energy_wh_tkm"]
 suites={"syn":["run{r}_syn/synthetic_baseline_metrics.csv","run{r}_syn/synthetic_extreme_metrics.csv"],
         "real_meas":["run{r}_real/real_world_api_baseline_metrics.csv"],"real_ext":["run{r}_real/real_world_api_extreme_metrics.csv"]}
@@ -9,7 +15,7 @@ for s,files in suites.items():
     T=collections.defaultdict(list)
     for r in (1,2,3):
         for f in files:
-            for row in csv.DictReader(open(f"{C}/{f.format(r=r)}")):
+            for row in csv.DictReader(open(_find(f.format(r=r)))):
                 T[row["method"]].append([float(row[k]) for k in K])
     names=sorted(T,key=lambda n:int(n.split(".")[0])); X=np.array([np.mean(T[n],0) for n in names])
     ours=np.array([int(n.split(".")[0]) in range(2,8) for n in names])
