@@ -23,6 +23,7 @@ import datetime
 import gzip
 import json
 import math
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -786,24 +787,35 @@ def fetch_real_world_multi_station_scenario(
     used_date = date_str or (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
     latest_gps_speed_mps: float | None = None
 
-    try:
-        stations_map = _fetch_stations_map()
-        used_date, tr_obj, comp_obj = _resolve_train_and_date(
-            date_str if date_str else None, int(train_number), ep_idx, stations_map
-        )
-        if tr_obj is not None:
-            actual_train_num = int(tr_obj.get("trainNumber", train_number))
-            train_cat = tr_obj.get("trainCategory", "Commuter")
-            commuter_line = tr_obj.get("commuterLineID", "") or ""
-            hops = _extract_corridor_hops(tr_obj.get("timeTableRows", []), stations_map, n_legs_target)
-            gps_map = _fetch_latest_gps_speeds()
-            latest_gps_speed_mps = gps_map.get(actual_train_num)
-    except Exception:
-        hops = []
-        data_source = "Offline Fallback Snapshot"
+    # A transient API error must not silently replace the requested journey: retry the whole fetch with a
+    # growing wait before falling back, and say so loudly when the fallback is used.
+    fetch_err: Exception | None = None
+    for attempt in range(4):
+        try:
+            stations_map = _fetch_stations_map()
+            used_date, tr_obj, comp_obj = _resolve_train_and_date(
+                date_str if date_str else None, int(train_number), ep_idx, stations_map
+            )
+            if tr_obj is not None:
+                actual_train_num = int(tr_obj.get("trainNumber", train_number))
+                train_cat = tr_obj.get("trainCategory", "Commuter")
+                commuter_line = tr_obj.get("commuterLineID", "") or ""
+                hops = _extract_corridor_hops(tr_obj.get("timeTableRows", []), stations_map, n_legs_target)
+                gps_map = _fetch_latest_gps_speeds()
+                latest_gps_speed_mps = gps_map.get(actual_train_num)
+            fetch_err = None
+            break
+        except Exception as exc:
+            hops = []
+            fetch_err = exc
+            if attempt < 3:
+                time.sleep(5.0 * (attempt + 1))
 
     if len(hops) < 1:
         data_source = "Offline Fallback Snapshot"
+        why = repr(fetch_err) if fetch_err is not None else "no usable hops"
+        print(f"[WARNING] Digitraffic journey unavailable (date={date_str}, train={train_number}, seed={seed}): "
+              f"{why} -> OFFLINE FALLBACK SNAPSHOT used", file=sys.stderr, flush=True)
         hops = []
         t0 = 0.0
         n_fb = min(n_legs_target, len(FALLBACK_FINNISH_STATIONS) - 1)

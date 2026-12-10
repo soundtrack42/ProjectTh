@@ -124,7 +124,7 @@ def generate_pipeline_stages(out_path: Path) -> None:
     bk_w, bk_h, bk_y = 3.45, 1.22, 0.42
     bk_x = cx[3] - 0.2 - bk_w / 2
     _card(ax, bk_x, bk_y, bk_w, bk_h, "Contract search tree (only if unsafe)",
-          ["C1 \u2192 \u03c6\u2081, C2 \u2192 \u03c6\u2082, \u03c6\u2083, C3 \u2192 \u03c6\u2084 (C4 eco coast:", "energy only) x 3 blend strengths;", "prune unsafe leaves, keep the best"],
+          ["C1 \u2192 \u03c6\u2081, C2 \u2192 \u03c6\u2082, \u03c6\u2083, C3 \u2192 \u03c6\u2084", "x 3 blend strengths;", "prune unsafe leaves, keep the best"],
           "#FEF2F2", "#E34948", "#991B1B", ft=FT, fb=FB, line_step=0.235)
     _arr(ax, (cx[3] - 0.4, top_y - 0.04), (cx[3] - 0.4, bk_y + bk_h + 0.05), col="#C73534", lw=1.7, ls="--", ms=15)
     _pill(ax, cx[3] - 0.95, 2.02, "unsafe", col="#991B1B", bg="#FEF2F2", ec="#F87171", fs=FS)

@@ -60,19 +60,17 @@ class TrajectoryShieldConfig:
     ucb_exploration_beta: float = 0.35
 
 
-# Certified Contract Library L_cert: 5 Assume-Guarantee Backup Contracts
+# Certified Contract Library L_cert: 4 Assume-Guarantee Backup Contracts
 CERTIFIED_CONTRACT_LIBRARY = (
     "C0_NOMINAL_BALANCED",     # Base contract: all 6 properties within nominal interior
     "C1_SPEED_SCISSOR_CLAMP",  # Order-1 speed recovery: clamps to 99% Scissor ceiling, preserves pace
     "C2_COMFORT_JERK_DAMP",    # Order-2/3 smoothness recovery: stretches cosine ramp, caps accel/brake
     "C3_DEADLINE_RECOVERY",    # Temporal recovery: minimal-energy projection onto on-time arrival cone
-    "C4_ECO_REGEN_COAST",      # Energy recovery: exploits downhill gravity / pre-zone coasting & regen
 )
 ACTIVE_RECOVERY_CONTRACTS = (
     "C1_SPEED_SCISSOR_CLAMP",
     "C2_COMFORT_JERK_DAMP",
     "C3_DEADLINE_RECOVERY",
-    "C4_ECO_REGEN_COAST",
 )
 
 
@@ -296,65 +294,6 @@ class GoodallTrajectoryShield:
             - ((env.t_curr - env.corridor.start_time_s) / dur_leg_s)
         ) * dur_leg_s
 
-    def _compute_eco_speed_limit(
-        self,
-        env,
-        v_cmd_cand: float,
-        a_start: float,
-        b_land: float,
-        v_pace_feasible: float,
-        v_obs: float,
-        v_lim_180_pre: float | None = None,
-        slope_120_pre: float | None = None,
-        ot_slack_pre: float | None = None,
-    ) -> float | None:
-        """
-        C4_ECO_REGEN_COAST recovery target (only used once another property has triggered the
-        shield): pre-zone and downhill coasting when positive on-track schedule slack is available.
-        The "going too fast" eco upper bound itself is applied upstream of the shield by
-        `eco_governor.EcoGovernor` and is not a shield trigger.
-        Returns capped speed target if commanding excess speed above the eco upper bound,
-        or None if nominal control passes.
-        """
-        use_cos = getattr(env.shaper, "use_cosine", True)
-        shaper_ready = (env.k_elapsed >= 8) and (not env.shaper.in_landing)
-        if not (shaper_ready and env.d_hat >= -0.55):
-            return None
-
-        x_rem = max(0.0, self.corridor.station_x_m - env.x_curr)
-        v_lim_180 = (
-            v_lim_180_pre
-            if v_lim_180_pre is not None
-            else self.corridor.get_speed_limit(min(self.corridor.station_x_m, env.x_curr + 180.0))
-        )
-        slope_120 = (
-            slope_120_pre
-            if slope_120_pre is not None
-            else (
-                self._mean_grade_ahead(env.physics, env.x_curr, self.corridor.station_x_m, 120.0)
-                if hasattr(env, "physics")
-                else 0.0
-            )
-        )
-        if ot_slack_pre is not None:
-            ot_slack = ot_slack_pre
-        else:
-            ot_fn = getattr(env, "compute_on_track_slack_s", None)
-            ot_slack = ot_fn(a_start, b_land) if ot_fn is not None else self._schedule_slack_s(env)
-
-        # 1) Pre-zone natural coasting into upcoming lower speed section
-        if env.d_hat >= -0.04 and v_obs > 13.0 and v_lim_180 < v_obs - 0.8 and ot_slack > 0.8:
-            v_pre_targ = max(v_lim_180 + 0.15, v_obs - 0.18)
-            if v_cmd_cand > v_pre_targ + 0.05:
-                return min(v_cmd_cand, v_pre_targ)
-
-        # 2) Downhill gravity assist: disengage traction when gravity sustains pace
-        if env.d_hat >= -0.04 and slope_120 < -0.004 and x_rem > 320.0 and env.u_act > 0.02 and v_obs >= v_pace_feasible + 0.05 and ot_slack > 1.0:
-            v_dh_targ = max(v_pace_feasible + 0.05, v_obs - 0.14)
-            if v_cmd_cand > v_dh_targ + 0.05:
-                return min(v_cmd_cand, v_dh_targ)
-        return None
-
     @staticmethod
     def _estimate_macro_energy_proxy(
         env,
@@ -438,7 +377,7 @@ class GoodallTrajectoryShield:
         rho_3 = jerk_est / self.cfg.max_jerk_mps3
         h_jerk = self.cfg.max_jerk_mps3 - jerk_est
 
-        # 4. Predictive Eco-Coasting & Regenerative Efficiency Certifier (C4_ECO_REGEN_COAST):
+        # 4. Energy pressure rho_E (scored in the tree objective, never a trigger):
         if rho_E_pre is not None:
             rho_E_base = rho_E_pre
         else:
@@ -637,25 +576,6 @@ class GoodallTrajectoryShield:
                 v_target_c2 = (v_ppo_safe + 0.40 * dv_damped) if x_rem_c > 450.0 else (v_ppo_safe - 0.08)
             return self._clamp(v_target_c2, 1.5, v_max_w1), a_c2, b_c2
 
-        if contract_name == "C4_ECO_REGEN_COAST":
-            v_obs_now = float(getattr(env, "v_meas", env.v_curr))
-            a_eco = 0.85 if env.k_elapsed <= 8 else min(a_w2, 0.90)
-            b_eco = min(b_w2, 0.72)
-            v_eco_lim = self._compute_eco_speed_limit(
-                env,
-                v_ppo_safe,
-                a_eco,
-                b_eco,
-                v_pace_feasible,
-                v_obs_now,
-                v_lim_180_pre=v_lim_180_pre,
-                slope_120_pre=slope_120_pre,
-                ot_slack_pre=ot_slack_pre,
-            )
-            if v_eco_lim is not None:
-                return self._clamp(v_eco_lim, 1.5, v_max_w1), a_eco, b_eco
-            return v_ppo_safe, a_eco, b_eco
-
         cos_buf = 0.06 if use_cos else 0.0
         v_req_anchor = v_pace_feasible + 0.28 * max(0.0, -env.d_hat) + (0.10 if env.d_hat < -0.25 else cos_buf)
         v_rec_target = max(min(v_ppo_safe, v_pace_feasible + 0.28), v_req_anchor)
@@ -724,18 +644,6 @@ class GoodallTrajectoryShield:
             v_feas_lat, _ = env.compute_feasible_deadline_pace(a_lat, b_lat)
             v_floor_lat = v_feas_lat + (0.25 if env.d_hat < -0.25 else (0.10 if use_cos else 0.0))
             v_target_lat = max(v_cmd_task, min(v_max_latch, v_floor_lat))
-        elif self.latched_contract == "C4_ECO_REGEN_COAST":
-            v_eco_lim = self._compute_eco_speed_limit(
-                env,
-                v_cmd_task,
-                a_lat,
-                b_lat,
-                v_pace_feasible,
-                v_obs,
-                v_lim_180_pre=v_lim_180_pre,
-                slope_120_pre=slope_120_pre,
-            )
-            v_target_lat = v_eco_lim if v_eco_lim is not None else v_cmd_task
         else:
             v_target_lat = v_cmd_task
         v_comp_latch = self._clamp(v_target_lat, 1.5, v_max_latch)
@@ -964,7 +872,7 @@ class GoodallTrajectoryShield:
             "C1_SPEED_SCISSOR_CLAMP",
             "C2_COMFORT_JERK_DAMP",
             "C2_COMFORT_JERK_DAMP",
-            "C4_ECO_REGEN_COAST",
+            "C2_COMFORT_JERK_DAMP",   # energy: never a trigger (h_E is constant), entry kept for indexing
             "C3_DEADLINE_RECOVERY",
             "C2_COMFORT_JERK_DAMP",
         )
@@ -1425,8 +1333,7 @@ def print_goodall_trajectory_scissor_diagnostics(
             f"UCB RECOVERY CONTRACT MIX ({n_runs} Runs) -> "
             f"C1(Speed): {contract_counts_tot.get('C1_SPEED_SCISSOR_CLAMP', 0)} | "
             f"C2(Smooth/Jerk): {contract_counts_tot.get('C2_COMFORT_JERK_DAMP', 0)} | "
-            f"C3(Deadline): {contract_counts_tot.get('C3_DEADLINE_RECOVERY', 0)} | "
-            f"C4(Eco/Gravity): {contract_counts_tot.get('C4_ECO_REGEN_COAST', 0)}"
+            f"C3(Deadline): {contract_counts_tot.get('C3_DEADLINE_RECOVERY', 0)}"
         )
     if pressures:
         print(

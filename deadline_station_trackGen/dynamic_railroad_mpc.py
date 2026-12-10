@@ -1951,7 +1951,6 @@ def evaluate_multi_station_journey(
         "C1_SPEED_SCISSOR_CLAMP": 0,
         "C2_COMFORT_JERK_DAMP": 0,
         "C3_DEADLINE_RECOVERY": 0,
-        "C4_ECO_REGEN_COAST": 0,
     }
     journey_ucb_state: dict = {} if shield_mode == "mps_rollout" else {}
     peak_pressures = {
