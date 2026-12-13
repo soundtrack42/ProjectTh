@@ -56,6 +56,7 @@ from real_world_rail_weather import (
 from bilbao_cbtc_ato import BilbaoCBTCATOController
 from eco_governor import EcoConfig, EcoGovernor, default_eco_config, physical_eco_config
 import wheel_rail_grip as _GRIP
+import along_route_weather
 import zone_mix as _ZMIX
 import eval_counter as _EC
 from goodall_trajectory_shield import (
@@ -91,6 +92,9 @@ COMFORT_ACTION_BOUND = True
 # shield's 99% band, and (a_start, b_land) at the comfort limits. ELECT_HARD_BOUNDS=0 removes both (study: the shield
 # and the reference filter then enforce the limits alone); literature pilots keep their decoding.
 HARD_ACTION_BOUNDS = os.environ.get("ELECT_HARD_BOUNDS", "1") != "0"
+# Reference filter before the MPC (_safe_reference: jerk, comfort, speed limit) of the shielded methods.
+# ELECT_REF_FILTER=0 skips it (study: the MPC then tracks the shaper's reference directly).
+REF_FILTER = os.environ.get("ELECT_REF_FILTER", "1") != "0"
 
 # Centre of the departure/shift-up acceleration rate decoded from the pilot action (a_start = centre + 0.22 a1)
 # for the proposed PPO methods (2-7); literature pilots always use 0.96. Default 0.96 (pilots trained with it).
@@ -117,6 +121,9 @@ ECO_MODE = "physical"
 #              is kept. The service resolves weather in WX_API_SLOT_S slots and has a per-leg bias (cancelled by
 #              anchoring on the value fetched at departure) plus per-request noise.
 #   "oracle":  the controller knows the true slow weather at every step (upper bound).
+# Benchmark legs carry the measured weather along the route (along_route_weather.py); ELECT_ALONG_ROUTE_WX=0 holds the
+# station weather for the whole leg instead.
+ALONG_ROUTE_WX = os.environ.get("ELECT_ALONG_ROUTE_WX", "1") != "0"
 WX_POLICY = "online"   # selected by design study S9 (weather_update_study.py)
 WX_FETCH_PERIOD_S = 60.0
 WX_FETCH_FAIL_P = 0.2
@@ -1070,7 +1077,7 @@ class MPCTransitionRailroadEnv:
                     v_c_i = self.v_meas + a_c * self.corridor.dt * (i_h + 1)
                     if v_c_i < v_ref_h[i_h]:
                         v_ref_h[i_h] = v_c_i if v_c_i > 0.0 else 0.0
-            if self.ref_safety_filter and not self.shaper.in_landing:
+            if self.ref_safety_filter and REF_FILTER and not self.shaper.in_landing:
                 v_ref_h = self._safe_reference(v_ref_h)
             elif self.ref_safety_filter:
                 self._rf_v = None   # landing follows the distance-locked stopping profile
@@ -1965,6 +1972,8 @@ def evaluate_multi_station_journey(
     second_spike = dict(empty_sp)
 
     cum_x_offset = 0.0
+    if ALONG_ROUTE_WX:
+        along_route_weather.attach(scenario)   # measured weather along every leg (all methods; before timing)
     actual_clock_t = float(scenario["legs"][0]["t_start"])
     _EC.N[0] = 0                     # model evaluations of this journey (machine-independent compute)
     n_unsafe_tot, n_monitored_tot, n_unsafe_prop_tot = 0, 0, 0

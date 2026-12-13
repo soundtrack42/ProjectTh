@@ -1000,6 +1000,7 @@ def fetch_real_world_multi_station_scenario(
             "lat_a": float(s_a["lat"]), "lon_a": float(s_a["lon"]),
             "lat_b": float(s_b["lat"]), "lon_b": float(s_b["lon"]),
             "hour_utc": int(hop.get("hour_utc", 12)), "date_str": used_date,
+            **({"dep_utc_s": float(s_a["dep_sched"])} if "dep_sched" in s_a else {}),   # along-route weather clock
             "latest_gps_speed_mps": latest_gps_speed_mps,
         })
         t_clock = leg_deadline_s + dwell_s

@@ -2,7 +2,7 @@
 # Full benchmark: 9 suites x 3 seed pairs (TTOBench lines with measured weather), 2 timing repeats of run 1 per suite
 # (latency = minimum over the three identical runs), eco-off runs (methods 2-7); 6 jobs at a time, one per physical core.
 R=${ELECT_RESULTS:-$(cd "$(dirname "$0")/../results" && pwd)}
-B=$R/bench4; L=$R/corelocks4; mkdir -p $B $R/off4 $L; rm -rf $L/*
+B=$R/bench4; L=$R/corelocks4; mkdir -p $B $R/off4 $L
 J=$R/jobs_b4; : > $J
 S=${ELECT_SUITES:-"FI real vaq syn CN_Songjiazhuang_Yizhuang CH_StGallen_Wil CH_Fribourg_Bern SE_Vasteras_Kolback"}
 for s in $S; do for i in 1 2 3; do echo "$s $i" >> $J; done; done

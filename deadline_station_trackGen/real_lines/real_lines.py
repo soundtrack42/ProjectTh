@@ -215,6 +215,8 @@ def to_real_track(scen: dict, seed: int, line: vq.VaqueroLine, v_cap: float = vq
             new.deadline_s = cor.deadline_s + shift
             d_allow = line_weather.apply(leg, new, cor, wx, int(seed), ep, extreme, int(leg["leg_idx"]) - 1,
                                          pk + 0.5 * L, float(line.pk_end))
+            leg.update({"wx_line_id": line.line_id, "wx_day": line_weather.journey_departure_utc(wx, ep, extreme)[0],
+                        "wx_pk_frac": (pk / float(line.pk_end), (pk + L) / float(line.pk_end))})   # along-route weather
         ph_real = vq._leg_physics(new)
         vq.attach_real_track(ph_real, new)
         d_t = float(np.round((vq.min_running_time_s(new, ph_real) - t_syn) * 2.0) / 2.0) + d_allow

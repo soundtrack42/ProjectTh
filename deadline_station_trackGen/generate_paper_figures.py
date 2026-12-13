@@ -597,6 +597,10 @@ def generate_empirical_figures(fig_dir: Path) -> None:
     mk = ("time", "stop_cm", "smooth", "energy", "loss", "mean_us", "p99_us", "max_us")
     for sn, cm in (("measured", csv_real_b), ("extreme", csv_real_e), ("synthetic", csv_synth)):
         _dump(f"bench_{sn}.dat", {"i": np.arange(n_meth), **{k: [cm[m][k] for m in full_method_keys] for k in mk}})
+    # Digitraffic, synthetic track: the 15 measured + 15 extreme journeys pooled (equal counts, so the mean of the two)
+    _dump("bench_digitraffic.dat", {"i": np.arange(n_meth), **{
+        k: [(max if k == "max_us" else (lambda a, b: 0.5 * (a + b)))(csv_real_b[m][k], csv_real_e[m][k])
+            for m in full_method_keys] for k in mk}})
     _tr5 = trajs_base["5. UCB-DMPS"]["traj"]
     with open(DATA_DIR / "bench_meta.tex", "w") as f:
         f.write("\\def\\benchLabels{" + ",".join("{" + l + "}" for l in short_lbls) + "}%\n")
