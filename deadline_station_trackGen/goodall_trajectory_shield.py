@@ -3,7 +3,7 @@ Module 3: Hierarchical Differential & Contract-Based Multi-Property Trajectory S
 (`goodall_trajectory_shield.py`).
 
 Unifies:
-  1. Goodall & Belardinelli (2026) Heteroscedastic GP/NLL 99% Scissor Tube (`2.576 * sigma_tube`).
+  1. Goodall & Belardinelli (2026) Heteroscedastic GP/NLL 99.999% Scissor Tube (`4.417 * sigma_tube`).
   2. Cano, Henzinger, & Kueffner (2026) Hierarchical Differential Safety Properties (Orders d=0..3:
      Position/Docking, Velocity, Acceleration, Jerk) & Derivative Pressure `rho_d(t) = ||d^d x_t|| / r_d`
      with Iterative Level-by-Level Pruning (`W_3 subset W_2 subset W_1`).
@@ -42,7 +42,7 @@ SHIELD_DEADLINE = __import__("os").environ.get("ELECT_SHIELD_DEADLINE", "1") != 
 @dataclass
 class TrajectoryShieldConfig:
     mode: str = "mps_rollout"               # "switch", "cbf_opt", or "mps_rollout" (Contract-DMPS)
-    z_sigma: float = 2.576                  # Exact 99% Gaussian quantile Phi^{-1}(0.995) = 2.576
+    z_sigma: float = 4.417                  # Exact 99.999% Gaussian quantile Phi^{-1}(0.999995) = 4.417
     base_sigma_mps: float = 0.0045          # Floor standard deviation sigma_0 (m/s)
     gamma_sigma: float = 0.65               # Stochastic tube variance contraction factor
     cruise_pincer_mps: float = 0.14         # Safe envelope margin in cruise (m/s)
@@ -63,7 +63,7 @@ class TrajectoryShieldConfig:
 # Certified Contract Library L_cert: 4 Assume-Guarantee Backup Contracts
 CERTIFIED_CONTRACT_LIBRARY = (
     "C0_NOMINAL_BALANCED",     # Base contract: all 6 properties within nominal interior
-    "C1_SPEED_SCISSOR_CLAMP",  # Order-1 speed recovery: clamps to 99% Scissor ceiling, preserves pace
+    "C1_SPEED_SCISSOR_CLAMP",  # Order-1 speed recovery: clamps to 99.999% Scissor ceiling, preserves pace
     "C2_COMFORT_JERK_DAMP",    # Order-2/3 smoothness recovery: stretches cosine ramp, caps accel/brake
     "C3_DEADLINE_RECOVERY",    # Temporal recovery: minimal-energy projection onto on-time arrival cone
 )

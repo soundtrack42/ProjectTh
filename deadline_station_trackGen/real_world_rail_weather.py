@@ -27,6 +27,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from pathlib import Path
 import numpy as np
 
 from railroad_corridor import (
@@ -44,6 +45,9 @@ from railroad_corridor import (
     CAR_LENGTH_M,
 )
 import railroad_corridor as _rc
+import subhourly_weather as _subwx
+
+_DT_DISK_CACHE = Path(__file__).resolve().parent / "data" / "digitraffic_cache"
 
 DIGITRAFFIC_HEADERS = {
     "Digitraffic-User": "ProjectTh-ATO-ContractShield-Research/1.0",
@@ -161,11 +165,15 @@ def _fetch_stations_map() -> dict[str, dict]:
     global _STATIONS_CACHE
     if _STATIONS_CACHE is not None:
         return _STATIONS_CACHE
-    st_list = _http_get_json(
-        "https://rata.digitraffic.fi/api/v1/metadata/stations",
-        headers=DIGITRAFFIC_HEADERS,
-        timeout=10.0,
-    )
+    disk_p = _DT_DISK_CACHE / "stations.json.gz"
+    if disk_p.exists():
+        st_list = json.loads(gzip.decompress(disk_p.read_bytes()).decode("utf-8"))
+    else:
+        st_list = _http_get_json(
+            "https://rata.digitraffic.fi/api/v1/metadata/stations",
+            headers=DIGITRAFFIC_HEADERS,
+            timeout=10.0,
+        )
     out: dict[str, dict] = {}
     for s in st_list:
         out[s["stationShortCode"]] = {
@@ -188,12 +196,16 @@ def _fetch_trains_and_comps_for_date(
             _CANDIDATES_DATE_CACHE.get(date_str, []),
         )
 
-    tr_list = _http_get_json(
-        f"https://rata.digitraffic.fi/api/v1/trains/{date_str}",
-        headers=DIGITRAFFIC_HEADERS,
-        timeout=25.0,
-        retries=2,
-    )
+    tp = _DT_DISK_CACHE / f"trains_{date_str}.json.gz"
+    if tp.exists():
+        tr_list = json.loads(gzip.decompress(tp.read_bytes()).decode("utf-8"))
+    else:
+        tr_list = _http_get_json(
+            f"https://rata.digitraffic.fi/api/v1/trains/{date_str}",
+            headers=DIGITRAFFIC_HEADERS,
+            timeout=25.0,
+            retries=2,
+        )
     trains_by_num: dict[int, dict] = {}
     commuter_cands: list[int] = []
     longdist_cands: list[int] = []
@@ -223,11 +235,15 @@ def _fetch_trains_and_comps_for_date(
 
     comps_by_num: dict[int, dict] = {}
     try:
-        comp_list = _http_get_json(
-            f"https://rata.digitraffic.fi/api/v1/compositions/{date_str}",
-            headers=DIGITRAFFIC_HEADERS,
-            timeout=15.0,
-        )
+        cp = _DT_DISK_CACHE / f"comps_{date_str}.json.gz"
+        if cp.exists():
+            comp_list = json.loads(gzip.decompress(cp.read_bytes()).decode("utf-8"))
+        else:
+            comp_list = _http_get_json(
+                f"https://rata.digitraffic.fi/api/v1/compositions/{date_str}",
+                headers=DIGITRAFFIC_HEADERS,
+                timeout=15.0,
+            )
         if isinstance(comp_list, list):
             for c in comp_list:
                 cnum = c.get("trainNumber")
@@ -801,8 +817,9 @@ def fetch_real_world_multi_station_scenario(
                 train_cat = tr_obj.get("trainCategory", "Commuter")
                 commuter_line = tr_obj.get("commuterLineID", "") or ""
                 hops = _extract_corridor_hops(tr_obj.get("timeTableRows", []), stations_map, n_legs_target)
-                gps_map = _fetch_latest_gps_speeds()
-                latest_gps_speed_mps = gps_map.get(actual_train_num)
+                if not (_DT_DISK_CACHE / f"trains_{used_date}.json.gz").exists():
+                    gps_map = _fetch_latest_gps_speeds()
+                    latest_gps_speed_mps = gps_map.get(actual_train_num)
             fetch_err = None
             break
         except Exception as exc:
@@ -866,9 +883,36 @@ def fetch_real_world_multi_station_scenario(
 
         lat_mid = 0.5 * (s_a["lat"] + s_b["lat"])
         lon_mid = 0.5 * (s_a["lon"] + s_b["lon"])
-        raw_weather = fetch_open_meteo_corridor_weather(
-            lat_mid, lon_mid, date_str=used_date, hour_utc=hop["hour_utc"]
+        raw_scaled_sched = hop["raw_sched_dur_s"] * (leg_len_m / max(500.0, curved_dist_m))
+        est_dur_s = max(min_feas_s + 240.0, raw_scaled_sched + 200.0)
+        n_w_steps = int(math.ceil(est_dur_s / 0.50)) + 40
+        dep_utc_s = float(s_a["dep_sched"]) if "dep_sched" in s_a else (
+            datetime.datetime.fromisoformat(used_date).replace(tzinfo=datetime.timezone.utc).timestamp()
+            + float(hop.get("hour_utc", 12)) * 3600.0
         )
+        fmi_series = (
+            _subwx.get_fmi_leg_series(
+                used_date, float(s_a["lat"]), float(s_a["lon"]), float(s_b["lat"]), float(s_b["lon"]),
+                dep_utc_s, max(0.5, raw_scaled_sched), n_w_steps, 0.50,
+            )
+            if _subwx.ENABLED
+            else None
+        )
+        if fmi_series is not None:
+            data_source = "Digitraffic + FMI 10-min"
+            raw_weather = {
+                "temp_c": float(fmi_series["T"][0]),
+                "rain_mm": float(fmi_series["rain"][0]),
+                "snow_cm": float(fmi_series["snow"][0]),
+                "wind_speed_ms": float(fmi_series["ws"][0]),
+                "wind_gust_ms": float(fmi_series["wg"][0]),
+                "wind_dir_deg": float(fmi_series["wd"][0]),
+                "source": fmi_series["source"],
+            }
+        else:
+            raw_weather = fetch_open_meteo_corridor_weather(
+                lat_mid, lon_mid, date_str=used_date, hour_utc=hop["hour_utc"]
+            )
         weather_eff, weather_name, mu_adhesion, drag_mult, is_harsh_leg = apply_harsh_weather_stress_noise(
             raw_weather,
             harsh_mode=harsh_weather_mode,
@@ -899,20 +943,41 @@ def fetch_real_world_multi_station_scenario(
             zones = apply_tail_clearance(zones, train_len_m)
 
         # Generate directional wind + turbulence profile
-        raw_scaled_sched = hop["raw_sched_dur_s"] * (leg_len_m / max(500.0, curved_dist_m))
         mass_adder = max(0.0, (leg_mass_kg / s_car - 85000.0) / 2200.0) + tail_clearance_time_s(zones, train_len_m)
         adhesion_adder = max(0.0, (0.90 - mu_adhesion) * 38.0)
 
-        w_prof, w_desc, w_meta, anem_sig = build_directional_wind_acceleration_profile(
-            max(min_feas_s + 240.0, raw_scaled_sched + 200.0),
-            dt=0.50,
-            track_bearing_deg=bearing_deg,
-            weather_dict=weather_eff,
-            seed=seed * 31 + leg_idx,
-            regime_drag_mult=drag_mult,
-            is_harsh=is_harsh_leg,
-            car_scale=s_car,
+        keep_measured = (
+            harsh_weather_mode in ("historic", "raw", "none")
+            or (harsh_weather_mode == "mixed" and (ep_idx % 2 == 0))
         )
+        if fmi_series is not None and keep_measured:
+            w_prof, w_desc, w_meta, anem_sig = _subwx.build_subhourly_wind_profile(
+                est_dur_s,
+                dt_s=0.50,
+                track_bearing_deg=bearing_deg,
+                ws_series=fmi_series["ws"],
+                wg_series=fmi_series["wg"],
+                wd_series=fmi_series["wd"],
+                temp_0=float(weather_eff["temp_c"]),
+                rain_0=float(weather_eff["rain_mm"]),
+                snow_0=float(weather_eff["snow_cm"]),
+                source_tag=weather_eff["source"],
+                seed=seed * 31 + leg_idx,
+                regime_drag_mult=drag_mult,
+                is_harsh=is_harsh_leg,
+                car_scale=s_car,
+            )
+        else:
+            w_prof, w_desc, w_meta, anem_sig = build_directional_wind_acceleration_profile(
+                est_dur_s,
+                dt=0.50,
+                track_bearing_deg=bearing_deg,
+                weather_dict=weather_eff,
+                seed=seed * 31 + leg_idx,
+                regime_drag_mult=drag_mult,
+                is_harsh=is_harsh_leg,
+                car_scale=s_car,
+            )
         mean_headwind = max(0.0, -float(np.mean(w_prof[: int(min_feas_s * 2.0)])))
         headwind_adder = mean_headwind * 22.0
         short_leg_adder = max(0.0, (5000.0 - leg_len_m) / 140.0)
@@ -964,6 +1029,18 @@ def fetch_real_world_multi_station_scenario(
             n_cars=n_cars_eff,
             train_length_m=train_len_m,
         )
+        if fmi_series is not None and keep_measured:
+            mu_s = np.array([
+                _classify_raw_weather({"temp_c": float(a), "rain_mm": float(r), "snow_cm": float(sn)})[1]
+                for a, r, sn in zip(fmi_series["T"], fmi_series["rain"], fmi_series["snow"])
+            ], dtype=np.float64)
+            corridor.slow_weather_profile = {
+                "temp_c": fmi_series["T"].copy(),
+                "mu": np.clip(mu_s, min(0.55, mu_adhesion), max(1.0, mu_adhesion)),
+            }
+            t_dt0 = datetime.datetime.fromtimestamp(dep_utc_s, datetime.timezone.utc)
+            sod = t_dt0.hour * 3600.0 + t_dt0.minute * 60.0 + t_dt0.second
+            corridor.wx_clock_offset_s = float(sod) - float(t_clock)
 
         cum_x_m += leg_len_m
         legs.append({

@@ -91,17 +91,23 @@ def attach_profiles(scen: dict, cond: str, seed: int) -> None:
     for leg in scen["legs"]:
         cor = leg["corridor"]
         n, dt = len(leg["wind_profile"]), cor.dt
-        dT, rmu = along_route_offsets(leg, n, dt)
-        T = cor.temp_celsius + dT
-        mu = cor.adhesion_mu_factor * rmu
+        pre = getattr(cor, "slow_weather_profile", None)
+        if pre is not None and len(pre.get("temp_c", [])) >= n:
+            T = np.asarray(pre["temp_c"][:n], dtype=np.float64).copy()
+            mu = np.asarray(pre["mu"][:n], dtype=np.float64).copy()
+        else:
+            dT, rmu = along_route_offsets(leg, n, dt)
+            T = cor.temp_celsius + dT
+            mu = cor.adhesion_mu_factor * rmu
         if cond == "front":
             t_sched = float(leg["deadline_s"] - leg["t_start"])
             t_f = rng.uniform(0.2, 0.7) * t_sched
             s = np.clip((np.arange(n) * dt - t_f) / FRONT_RAMP_S, 0.0, 1.0)
             T = T - rng.uniform(4.0, 10.0) * s
             mu = mu * (1.0 - (1.0 - rng.uniform(0.75, 0.88)) * s)
-        cor.slow_weather_profile = {"temp_c": T, "mu": np.clip(mu, 0.62, 1.0)}
-        cor.wx_clock_offset_s = float(np.random.default_rng((seed, 992)).uniform(0.0, 900.0))
+        cor.slow_weather_profile = {"temp_c": T, "mu": np.clip(mu, 0.55, 1.0)}
+        if not hasattr(cor, "wx_clock_offset_s"):
+            cor.wx_clock_offset_s = float(np.random.default_rng((seed, 992)).uniform(0.0, 900.0))
 
 
 def scenarios(suite: str, real_pkl: str | None) -> list[dict]:
@@ -113,17 +119,23 @@ def scenarios(suite: str, real_pkl: str | None) -> list[dict]:
 
 
 def fetch_real(out: str) -> None:
-    scens = [RW.fetch_real_world_multi_station_scenario(date_str=None, train_number=8311, n_legs_max=0,
-                                                         seed=9000 + ep * 29, ep_idx=ep, harsh_weather_mode="mixed")
-             for ep in range(N_JOURNEYS)]
-    for s in scens:  # warm the hourly cache for both stations of every leg (network only here)
-        for leg in s["legs"]:
-            if "lat_a" in leg:
-                _hourly(leg["lat_a"], leg["lon_a"], leg["date_str"])
-                _hourly(leg["lat_b"], leg["lon_b"], leg["date_str"])
+    hist = {int(h["ep"]): h for h in json.load(open("historic_extreme_suite.json"))}
+    scens = []
+    for ep in range(N_JOURNEYS):
+        if ep in hist:
+            h = hist[ep]
+            sc = RW.fetch_real_world_multi_station_scenario(
+                date_str=h["date"], train_number=int(h["train_number"]), n_legs_max=0,
+                seed=int(h["seed"]), ep_idx=0, harsh_weather_mode="historic",
+            )
+        else:
+            sc = RW.fetch_real_world_multi_station_scenario(
+                date_str="2026-11-16", train_number=8311, n_legs_max=0,
+                seed=9000 + ep * 29, ep_idx=ep, harsh_weather_mode="mixed",
+            )
+        scens.append(sc)
     pickle.dump(scens, open(out, "wb"))
-    pickle.dump(dict(RW._WEATHER_CACHE), open(out + ".wxcache", "wb"))
-    print("saved", len(scens), "journeys,", sum(len(s["legs"]) for s in scens), "legs;", scens[0]["date_str"])
+    print("saved", len(scens), "journeys,", sum(len(s["legs"]) for s in scens), "legs;", scens[0]["data_source"])
 
 
 def run(suite: str, cond: str, policy: str, method: str, out: str, real_pkl: str | None) -> None:

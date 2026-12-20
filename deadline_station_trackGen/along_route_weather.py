@@ -112,6 +112,7 @@ def attach(scenario: dict) -> None:
     for leg in scenario["legs"]:
         cor = leg["corridor"]
         if getattr(cor, "slow_weather_profile", None) is not None:
+            STATS["measured"] += 1
             continue
         n, d_t = len(leg["wind_profile"]), float(cor.dt)
         res = None

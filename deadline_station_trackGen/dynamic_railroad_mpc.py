@@ -1252,7 +1252,8 @@ class MPCTransitionRailroadEnv:
                 if self.use_cosine_shaper
                 else self.corridor.compute_free_spatial_ceiling(self.x_curr, b_land_cos)
             )
-            rho_1_vel = (v_next + 2.576 * self.sigma_tube) / max(1.0, v_ceil_now)
+            z_sh = self.traj_shield.cfg.z_sigma if self.traj_shield is not None else 4.417
+            rho_1_vel = (v_next + z_sh * self.sigma_tube) / max(1.0, v_ceil_now)
             rho_2_acc = max(a_real / self.corridor.comfort_accel_max, -a_real / self.corridor.comfort_braking_max)
             rho_3_jerk = jerk / 0.48
 
@@ -1276,7 +1277,7 @@ class MPCTransitionRailroadEnv:
             macro_n_sub += 1
 
             if record_micro:
-                scis_rad = 2.576 * self.sigma_tube
+                scis_rad = z_sh * self.sigma_tube
                 reg_name, env_margin = (
                     self.traj_shield.compute_regime_and_envelope_margin(
                         self.v_curr, float(v_ref_h[0]), self.shaper.in_landing
@@ -1346,7 +1347,7 @@ class MPCTransitionRailroadEnv:
                 d_shift = abs(self.d_hat - d_hat_at_trigger)
                 v_track_err = abs(self.v_meas - v_emu_step)
                 # Wang et al. (2026) Eq. 24-25 online fuzzy satisfaction mu_min in [0, 1]:
-                mu_y = max(0.0, 1.0 - v_track_err / (2.576 * self.sigma_tube + 0.095))
+                mu_y = max(0.0, 1.0 - v_track_err / (z_sh * self.sigma_tube + 0.095))
                 mu_d = max(0.0, 1.0 - d_shift / 0.175)
                 self.mu_min_curr = min(mu_y, mu_d)
                 # Inductive remaining-horizon reachable tube projection (Sun et al. 2024 Eq. 18):
@@ -1354,7 +1355,7 @@ class MPCTransitionRailroadEnv:
                 v_rem_tube_top = (
                     self.v_meas
                     + rem_sub * self.corridor.dt * max(0.0, a_meas_obs + 0.5 * self.d_hat)
-                    + 2.576 * self.sigma_tube
+                    + z_sh * self.sigma_tube
                 )
                 sig_tach_pre = (self.speed_sensor_noise_mps / self.corridor.dt) * 1.8
                 if (
@@ -2167,7 +2168,8 @@ def evaluate_multi_station_journey(
 
             if eff_dwell_s > 0.0:
                 n_dwell = int(eff_dwell_s / cor_leg.dt)
-                scis_dwell = 2.576 * float(env.sigma_tube)
+                z_sh_dwell = env.traj_shield.cfg.z_sigma if env.traj_shield is not None else 4.417
+                scis_dwell = z_sh_dwell * float(env.sigma_tube)
                 env_dwell = scis_dwell + 0.015
                 for d_i in range(1, n_dwell + 1):
                     chained_micro.append({
@@ -2838,6 +2840,8 @@ def main():
         ("6. Stable-Accel PPO (No Cosine, Unshielded)", "RL_FREE_LEARNED", None),
         ("7. Stable-Accel PPO + Jerk-Horizon UCB-DMPS", "RL_FREE_LEARNED", "mps_rollout"),
         ("8. Bilbao (2025) CBTC-ATO (RMBTP + PI)", "BILBAO_CBTC_ATO", None),
+        ("19. Stable-Accel PPO + Switch MPS", "RL_FREE_LEARNED", "switch"),
+        ("20. Stable-Accel PPO + 1-Step DCBF", "RL_FREE_LEARNED", "cbf_opt"),
     ]
     lit_factories = {}
     if not args.no_literature:
@@ -3133,6 +3137,9 @@ def main():
         _print_spike_profiler(dmps_ext, "EXTREME NOISE SCENARIOS")
         print_goodall_trajectory_scissor_diagnostics(dmps_ext, subset_label="EXTREME NOISE SCENARIOS")
 
+    if os.environ.get("ELECT_ONLY_METHODS"):
+        return
+
     plot_base_scen = sample_base_scenario if sample_base_scenario is not None else sample_ext_scenario
     plot_base_nw = sample_base_no_wind if sample_base_no_wind is not None else sample_ext_no_wind
     plot_base_trajs = sample_base_trajs if sample_base_trajs else sample_ext_trajs
@@ -3207,11 +3214,14 @@ def main():
     axes[0, 2].legend(fontsize=7.0, loc="upper left")
     axes[0, 2].grid(True, alpha=0.3)
 
-    short_labels = [
-        "Greedy", "PPO Unsh", "PPO+Sw",
-        "PPO+DCBF", "PPO+DMPS", "Stab Unsh", "Stab+DMPS", "Bilbao'25",
-        "Xiao'23", "Zhong'22", "CDQ'25", "S-SARSA'23", "EITOP'25", "SRL'23", "SSA-DRL'25", "S-PPO'24", "ES-MEDRL'24", "GA-DDPG'25",
-    ][: len(method_specs)]
+    _label_map = {
+        "1": "Greedy", "2": "PPO Unsh", "3": "PPO+Sw", "4": "PPO+DCBF", "5": "PPO+DMPS",
+        "6": "Stab Unsh", "7": "Stab+DMPS", "8": "Bilbao'25",
+        "9": "Xiao'23", "10": "Zhong'22", "11": "CDQ'25", "12": "S-SARSA'23",
+        "13": "EITOP'25", "14": "SRL'23", "15": "SSA-DRL'25", "16": "S-PPO'24",
+        "17": "ES-MEDRL'24", "18": "GA-DDPG'25", "19": "Stab+Sw", "20": "Stab+DCBF",
+    }
+    short_labels = [_label_map.get(m[0].split(".")[0], m[0][:10]) for m in method_specs]
     x_pos = np.arange(len(method_specs))
     w_b = 0.26
 

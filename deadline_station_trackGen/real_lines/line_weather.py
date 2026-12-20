@@ -28,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 PROJ = HERE.parent
 sys.path.insert(0, str(PROJ))
 import real_world_rail_weather as RW  # noqa: E402
+import subhourly_weather as _subwx    # noqa: E402
 
 WX_DIR = PROJ / "data" / "real_lines" / "weather"
 ORDINARY_DATE = "2026-11-16"            # the ordinary day of the Digitraffic measured suite
@@ -153,17 +154,55 @@ def leg_weather(wx: dict, day: str, t_utc: dt.datetime, pk_frac: float) -> dict:
 
 def apply(leg: dict, new, cor, wx: dict, seed: int, ep: int, extreme: bool, leg_i: int, pk_mid: float,
           line_len_m: float) -> float:
-    """Replaces the leg's synthetic weather by the measured one; returns the change of the leg's grip time allowance
-    (the synthetic suite adds 4 s to a leg whose grip is below 0.85)."""
+    """Replaces the leg's synthetic weather by the measured one (sub-hourly station observations when available,
+    else hourly Open-Meteo ERA5); returns the change of the leg's grip time allowance."""
     day, t_dep = journey_departure_utc(wx, ep, extreme)
     t_leg = t_dep + dt.timedelta(seconds=float(new.start_time_s))
-    raw = leg_weather(wx, day, t_leg, pk_mid / max(1.0, line_len_m))
+    dur = max(float(new.deadline_s - new.start_time_s) + 200.0, 0.5 * len(leg["wind_profile"]))
+    n_w = int(math.ceil(dur / 0.50)) + 40
+    L = float(getattr(cor, "station_x_m", leg.get("leg_length_m", 4000.0)))
+    f0 = max(0.0, (pk_mid - 0.5 * L) / max(1.0, line_len_m))
+    f1 = min(1.0, (pk_mid + 0.5 * L) / max(1.0, line_len_m))
+    t_leg_ts = t_leg.replace(tzinfo=dt.timezone.utc).timestamp()
+    t_sched = max(0.5, float(new.deadline_s - new.start_time_s))
+    sub = _subwx.get_line_leg_series(wx["line"], t_leg_ts, t_sched, f0, f1, n_w, 0.50) if _subwx.ENABLED else None
+
+    if sub is not None:
+        raw = {
+            "temp_c": float(sub["T"][0]),
+            "rain_mm": float(sub["rain"][0]),
+            "snow_cm": float(sub["snow"][0]),
+            "wind_speed_ms": float(sub["ws"][0]),
+            "wind_gust_ms": float(sub["wg"][0]),
+            "wind_dir_deg": float(sub["wd"][0]),
+            "source": sub["source"],
+        }
+    else:
+        raw = leg_weather(wx, day, t_leg, pk_mid / max(1.0, line_len_m))
+
     w_eff, name, mu, drag, is_h = RW.apply_harsh_weather_stress_noise(
         raw, "historic" if extreme else "raw", leg_i, ep, np.random.default_rng(seed * 7 + leg_i))
-    dur = max(float(new.deadline_s - new.start_time_s) + 200.0, 0.5 * len(leg["wind_profile"]))
-    w_prof, w_desc, w_meta, anem = RW.build_directional_wind_acceleration_profile(
-        dur, dt=0.50, track_bearing_deg=wx["bearing_deg"], weather_dict=w_eff, seed=seed * 31 + leg_i,
-        regime_drag_mult=drag, is_harsh=is_h, car_scale=float(getattr(cor, "car_scale", 1.0)))
+
+    if sub is not None:
+        w_prof, w_desc, w_meta, anem = _subwx.build_subhourly_wind_profile(
+            dur, dt_s=0.50, track_bearing_deg=wx["bearing_deg"],
+            ws_series=sub["ws"], wg_series=sub["wg"], wd_series=sub["wd"],
+            temp_0=float(w_eff["temp_c"]), rain_0=float(w_eff["rain_mm"]), snow_0=float(w_eff["snow_cm"]),
+            source_tag=w_eff["source"], seed=seed * 31 + leg_i, regime_drag_mult=drag, is_harsh=is_h,
+            car_scale=float(getattr(cor, "car_scale", 1.0)),
+        )
+        mu_s = np.array([
+            RW._classify_raw_weather({"temp_c": float(a), "rain_mm": float(r), "snow_cm": float(sn)})[1]
+            for a, r, sn in zip(sub["T"], sub["rain"], sub["snow"])
+        ], dtype=np.float64)
+        new.slow_weather_profile = {"temp_c": sub["T"].copy(), "mu": np.clip(mu_s, min(0.55, float(mu)), max(1.0, float(mu)))}
+        sod = t_leg.hour * 3600.0 + t_leg.minute * 60.0 + t_leg.second
+        new.wx_clock_offset_s = float(sod) - float(new.start_time_s)
+    else:
+        w_prof, w_desc, w_meta, anem = RW.build_directional_wind_acceleration_profile(
+            dur, dt=0.50, track_bearing_deg=wx["bearing_deg"], weather_dict=w_eff, seed=seed * 31 + leg_i,
+            regime_drag_mult=drag, is_harsh=is_h, car_scale=float(getattr(cor, "car_scale", 1.0)))
+
     rng = np.random.default_rng(seed * 7919 + 101 + leg_i)
     new.weather_condition = name
     new.adhesion_mu_factor = float(mu)
