@@ -33,7 +33,7 @@ rail_rl_env/
 !deadline_station_trackGen/repro/**
 !deadline_station_trackGen/checkpoints/
 deadline_station_trackGen/checkpoints/*
-# PPO pilots, 3 seeds (repro/one_b4.sh) and the no-action-bounds ablation (App. nobounds); shield emulator
+# PPO pilots, 3 seeds and the no-action-bounds ablation (App. nobounds); shield emulator
 !deadline_station_trackGen/checkpoints/best_ppo_cosine_pilot.pt
 !deadline_station_trackGen/checkpoints/best_ppo_free_pilot.pt
 !deadline_station_trackGen/checkpoints/best_base_cos_s7.pt
@@ -63,6 +63,7 @@ deadline_station_trackGen/data/*
 # never release these, even inside the folders above
 __pycache__/
 *.pyc
+*.sh
 # internal studies not in the report (kept locally)
 deadline_station_trackGen/guideline_planner.py
 deadline_station_trackGen/latency_robustness_study.py
