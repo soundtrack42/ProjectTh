@@ -113,6 +113,9 @@ ECO_CONFIG: "EcoConfig | bool | None" = None
 # Governor of the proposed pilots: "physical" (default; formulas from the vehicle data, eco_governor.PHYSICAL) or
 # "rules" (the tuned fixed rules: energy limits for the cosine pilot, schedule bound for UCB-DMPS).
 ECO_MODE = "physical"
+# Option A + B defaults for ELECT pilots (env vars allow clean ablations without affecting legacy baselines):
+ELECT_BOUNDED_TIME_OBS: bool = bool(int(os.environ.get("ELECT_BOUNDED_TIME_OBS", "1")))
+ELECT_ECO_SCHEDULE_BOUND: bool = bool(int(os.environ.get("ELECT_ECO_SCHEDULE_BOUND", "1")))
 # Slow-weather knowledge of the controller (temperature, rail adhesion). The plant may carry a true slow-weather
 # profile along the leg (corridor.slow_weather_profile: per-step "temp_c", "mu"; shared by all methods).
 #   "station": measured at the departure station, held until the next station.
@@ -197,6 +200,7 @@ class MPCTransitionRailroadEnv:
         self.rew_pace_change_w = 0.0
         self.rew_ontrack_w = 0.0
         self.rew_ontrack_band_s = 4.0
+        self.bounded_time_obs = False
         self.a_start_center = 0.96
         # Optional rule layer of a literature pilot (e.g. EITOP expert rules), applied right after decoding:
         self.pilot_filter = None
@@ -860,7 +864,7 @@ class MPCTransitionRailroadEnv:
         return np.array([
             self.x_curr / self.corridor.station_x_m,
             x_rem / self.corridor.station_x_m,
-            t_rem / 450.0,
+            float(np.tanh(t_rem / 450.0)) if self.bounded_time_obs else (t_rem / 450.0),
             self.v_meas / 18.0,
             v_naive / 18.0,
             v_kin_hint / 18.0,
@@ -1252,7 +1256,7 @@ class MPCTransitionRailroadEnv:
                 if self.use_cosine_shaper
                 else self.corridor.compute_free_spatial_ceiling(self.x_curr, b_land_cos)
             )
-            z_sh = self.traj_shield.cfg.z_sigma if self.traj_shield is not None else 4.417
+            z_sh = self.traj_shield.cfg.z_sigma if self.traj_shield is not None else float(os.environ.get("ELECT_Z_SIGMA", "3.291"))
             rho_1_vel = (v_next + z_sh * self.sigma_tube) / max(1.0, v_ceil_now)
             rho_2_acc = max(a_real / self.corridor.comfort_accel_max, -a_real / self.corridor.comfort_braking_max)
             rho_3_jerk = jerk / 0.48
@@ -1742,6 +1746,8 @@ def train_pure_ppo_cosine_pilot(
     init_state: dict | None = None,
     pace_change_w: float = 0.0,
     ontrack_w: float = 0.0,
+    ontrack_band_s: float = 4.0,
+    bounded_time_obs: bool = False,
     a_start_center: float = 0.96,
     reward_fn=None,
     comfort_bound: bool = False,
@@ -1758,6 +1764,8 @@ def train_pure_ppo_cosine_pilot(
     env.coast_enabled = bool(coast)
     env.rew_pace_change_w = float(pace_change_w)
     env.rew_ontrack_w = float(ontrack_w)
+    env.rew_ontrack_band_s = float(ontrack_band_s)
+    env.bounded_time_obs = bool(bounded_time_obs)
     env.a_start_center = float(a_start_center)
     env.comfort_action_bound = bool(comfort_bound)
     env.hard_bounds = HARD_ACTION_BOUNDS if comfort_bound else True
@@ -2006,6 +2014,7 @@ def evaluate_multi_station_journey(
             env.comfort_action_bound = COMFORT_ACTION_BOUND
             env.hard_bounds = HARD_ACTION_BOUNDS
         if mode in ("RL_LEARNED", "RL_FREE_LEARNED"):
+            env.bounded_time_obs = ELECT_BOUNDED_TIME_OBS
             if ECO_CONFIG is not None:      # user / vehicle-specific eco governor (--eco-config)
                 if ECO_CONFIG is not False and ECO_CONFIG.adaptive:
                     if eco_journey is None:
@@ -2014,7 +2023,7 @@ def evaluate_multi_station_journey(
                 else:
                     env.eco = EcoGovernor(ECO_CONFIG) if ECO_CONFIG is not False else None
             elif ECO_MODE == "physical":    # default: physics-based governor, identical for methods 2-7
-                env.eco = EcoGovernor(physical_eco_config(schedule_bound=False))
+                env.eco = EcoGovernor(physical_eco_config(schedule_bound=ELECT_ECO_SCHEDULE_BOUND))
             elif mode == "RL_LEARNED" and OUR_ECO_ENERGY_LIMITS:   # --eco-mode rules: tuned fixed rules
                 env.eco = EcoGovernor(default_eco_config(True, schedule_bound=env.eco is not None, energy_limits=True))
         obs = env.reset(corridor_override=cor_leg, wind_profile=wind_prof)
@@ -2168,7 +2177,7 @@ def evaluate_multi_station_journey(
 
             if eff_dwell_s > 0.0:
                 n_dwell = int(eff_dwell_s / cor_leg.dt)
-                z_sh_dwell = env.traj_shield.cfg.z_sigma if env.traj_shield is not None else 4.417
+                z_sh_dwell = env.traj_shield.cfg.z_sigma if env.traj_shield is not None else float(os.environ.get("ELECT_Z_SIGMA", "3.291"))
                 scis_dwell = z_sh_dwell * float(env.sigma_tube)
                 env_dwell = scis_dwell + 0.015
                 for d_i in range(1, n_dwell + 1):

@@ -334,7 +334,7 @@ class EcoGovernor:
         v_meas = float(env.v_meas)
         need_fw = v_new > c.v_knee
         need_sb = c.schedule_bound and v_new > v_meas + 0.02
-        v_req = required_pace(min(c.v_knee, v_meas) if need_sb else c.v_knee) if (need_fw or need_sb) else 0.0
+        v_req = required_pace(max(1.5, min(c.v_knee, v_meas)) if need_sb else c.v_knee) if (need_fw or need_sb) else 0.0
         if need_fw:                           # field weakening only as far as the deadline needs it
             v_new = min(v_new, max(c.v_knee, v_req))
         if c.schedule_bound:                  # at the required pace: hold the speed, never brake

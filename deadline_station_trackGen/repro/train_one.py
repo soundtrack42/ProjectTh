@@ -16,8 +16,15 @@ P = L.CKPT_DIR
 if kind.startswith("pilot_"):
     pilot, seed = kind.split("_")[1], int(arg)
     prefix = f"base_{pilot}_s{seed}" + os.environ.get("ELECT_CKPT_TAG", "")
-    _, hist = D.train_pure_ppo_cosine_pilot(RailroadCorridor(), emulator=emu, epochs=400, wind_mode="mixed", seed=seed,
-                                            checkpoint_prefix=prefix, use_cosine_shaper=(pilot == "cos"), comfort_bound=True)
+    ontrack_w = float(os.environ.get("ELECT_ONTRACK_W", "0.08"))
+    ontrack_band = float(os.environ.get("ELECT_ONTRACK_BAND", "1.5"))
+    bounded_t = bool(int(os.environ.get("ELECT_BOUNDED_TIME_OBS", "1")))
+    _, hist = D.train_pure_ppo_cosine_pilot(
+        RailroadCorridor(), emulator=emu, epochs=400, wind_mode="mixed", seed=seed,
+        checkpoint_prefix=prefix, use_cosine_shaper=(pilot == "cos"), comfort_bound=True,
+        ontrack_w=ontrack_w, ontrack_band_s=ontrack_band, bounded_time_obs=bounded_t,
+    )
+    os.makedirs(os.path.join(SRC, "checkpoints", "history"), exist_ok=True)
     json.dump(hist, open(os.path.join(SRC, "checkpoints", "history", f"hist_{prefix}.json"), "w"))
 else:
     name, tag = arg.split(":"); tag = int(tag)

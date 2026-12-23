@@ -35,7 +35,7 @@ class ShieldConfig:
     brake_lookahead_steps: int = 8
 
     # --- Heteroscedastic Uncertainty Tube (Goodall & Belardinelli 2026) & DMPS (Banerjee et al. 2024) ---
-    z_sigma: float = 4.417                 # Exact 99.999% Gaussian quantile Phi^{-1}(0.999995) = 4.417
+    z_sigma: float = float(__import__("os").environ.get("ELECT_Z_SIGMA", "3.291"))  # Exact 99.9% Gaussian quantile Phi^{-1}(0.9995) = 3.291
     base_sigma_mps: float = 0.0045         # Baseline floor standard deviation sigma_0 (m/s)
     gamma_sigma: float = 0.65              # Contraction factor for multi-step variance recursion
     cbf_alpha: float = 0.55                # Discrete-time CBF decay rate alpha in (0, 1) (Fisac 2024)

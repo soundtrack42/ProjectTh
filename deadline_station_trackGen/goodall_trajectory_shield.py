@@ -42,7 +42,7 @@ SHIELD_DEADLINE = __import__("os").environ.get("ELECT_SHIELD_DEADLINE", "1") != 
 @dataclass
 class TrajectoryShieldConfig:
     mode: str = "mps_rollout"               # "switch", "cbf_opt", or "mps_rollout" (Contract-DMPS)
-    z_sigma: float = 4.417                  # Exact 99.999% Gaussian quantile Phi^{-1}(0.999995) = 4.417
+    z_sigma: float = float(__import__("os").environ.get("ELECT_Z_SIGMA", "3.291"))  # Exact 99.9% Gaussian quantile Phi^{-1}(0.9995) = 3.291
     base_sigma_mps: float = 0.0045          # Floor standard deviation sigma_0 (m/s)
     gamma_sigma: float = 0.65               # Stochastic tube variance contraction factor
     cruise_pincer_mps: float = 0.14         # Safe envelope margin in cruise (m/s)
